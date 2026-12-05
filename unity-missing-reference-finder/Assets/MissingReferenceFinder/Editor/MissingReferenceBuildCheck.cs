@@ -24,13 +24,11 @@ namespace Hidano.MissingReferenceFinder.Editor
     /// ログには「どのファイルの / どの GameObject (階層パス) の / 上から何番目のどのコンポーネントの / どのフィールド」が
     /// 壊れているかと、その対処法を出力する。Prefab インスタンス内のオブジェクトは元 Prefab を読み込んで名前を解決する。
     ///
-    /// 有効/無効はメニュー (Tools/Hidano/Check Missing References On Build) または
+    /// 有効/無効はメニュー (Tools/Hidano/MissingReferenceFinder/Check Missing References On Build) または
     /// <see cref="MissingReferenceFinderWindow"/> から切り替えられる。
     /// </summary>
     public sealed class MissingReferenceBuildCheck : IPreprocessBuildWithReport
     {
-        private const string ToggleMenuPath = "Tools/Hidano/Check Missing References On Build";
-        private const string RunMenuPath = "Tools/Hidano/Run Pre-Build Missing Reference Check";
         private const string EditorPrefsKey = "Hidano.MissingReferenceBuildCheck.Enabled";
         private const string LogPrefix = "[MissingReferenceBuildCheck]";
 
@@ -86,6 +84,13 @@ namespace Hidano.MissingReferenceFinder.Editor
 
         private static readonly Regex ModificationValueRegex =
             new Regex(@"^\s*value:\s*(.*)$", RegexOptions.Compiled);
+
+        // PrefabInstance の m_RemovedComponents / m_RemovedGameObjects 各要素。例: "    - {fileID: 123, guid: ..., type: 3}"
+        private static readonly Regex RemovedObjectItemRegex =
+            new Regex(@"^\s*-\s*\{fileID:\s*(-?\d+)", RegexOptions.Compiled);
+
+        private const string RemovedComponentsKey = "m_RemovedComponents";
+        private const string RemovedGameObjectsKey = "m_RemovedGameObjects";
 
         // 例: "  m_Name: Foo"
         private static readonly Regex NameRegex =
@@ -257,21 +262,21 @@ namespace Hidano.MissingReferenceFinder.Editor
 
         public int callbackOrder => -100;
 
-        [MenuItem(ToggleMenuPath)]
+        [MenuItem(MenuPaths.BuildCheckToggle, false, MenuPaths.BuildCheckTogglePriority)]
         private static void ToggleEnabled()
         {
             Enabled = !Enabled;
         }
 
-        [MenuItem(ToggleMenuPath, true)]
+        [MenuItem(MenuPaths.BuildCheckToggle, true, MenuPaths.BuildCheckTogglePriority)]
         private static bool ToggleEnabledValidate()
         {
-            Menu.SetChecked(ToggleMenuPath, Enabled);
+            Menu.SetChecked(MenuPaths.BuildCheckToggle, Enabled);
             return true;
         }
 
         /// <summary>ビルドせずに同じチェックを手動実行する。</summary>
-        [MenuItem(RunMenuPath)]
+        [MenuItem(MenuPaths.BuildCheckRun, false, MenuPaths.BuildCheckRunPriority)]
         private static void RunManually()
         {
             var missingCount = CheckBuildScenes(out _);
@@ -296,7 +301,7 @@ namespace Hidano.MissingReferenceFinder.Editor
                     $"内訳: {breakdown}\n" +
                     "Console で \"[Missing\" を検索し、各エラーログを選択すると「GameObject / コンポーネント / フィールド / 対処」の詳細が表示されます。" +
                     "ログをクリックすると該当オブジェクトが選択されます (シーンを開いている場合)。\n" +
-                    $"修正後は {RunMenuPath} でビルドせずに再確認できます。");
+                    $"修正後は {MenuPaths.BuildCheckRun} でビルドせずに再確認できます。");
             }
         }
 
@@ -411,6 +416,25 @@ namespace Hidano.MissingReferenceFinder.Editor
         // YAML ドキュメント
         // ------------------------------------------------------------------
 
+        /// <summary>PrefabInstance のオーバーライドが Unity に適用されない (= 未使用) 理由。</summary>
+        private enum UnusedOverrideReason
+        {
+            /// <summary>未使用ではない (または判定できない)。Missing として扱う。</summary>
+            None,
+
+            /// <summary>対象コンポーネントにそのプロパティが存在しない (フィールド名の変更・削除)。</summary>
+            PropertyNotFound,
+
+            /// <summary>対象コンポーネント / GameObject が元 Prefab から削除されている。</summary>
+            TargetNotInSourcePrefab,
+
+            /// <summary>対象コンポーネントがインスタンス側で Remove Component されている (m_RemovedComponents)。</summary>
+            ComponentRemovedOnInstance,
+
+            /// <summary>対象 (またはその親) の GameObject がインスタンス側で削除されている (m_RemovedGameObjects)。</summary>
+            GameObjectRemovedOnInstance,
+        }
+
         private sealed class MissingEntry
         {
             /// <summary>フィールド名 (配列の場合は "name[index]")。PrefabInstance のオーバーライドの場合は propertyPath。</summary>
@@ -453,6 +477,12 @@ namespace Hidano.MissingReferenceFinder.Editor
             /// <summary>PrefabInstance の m_Modifications による m_Name 上書き (元 Prefab 内 fileID → 名前)。</summary>
             public readonly Dictionary<long, string> NameOverrides = new Dictionary<long, string>();
 
+            /// <summary>PrefabInstance でインスタンス側から削除された元 Prefab 内コンポーネントの fileID (m_RemovedComponents)。</summary>
+            public readonly HashSet<long> RemovedComponentFileIds = new HashSet<long>();
+
+            /// <summary>PrefabInstance でインスタンス側から削除された元 Prefab 内 GameObject の fileID (m_RemovedGameObjects)。</summary>
+            public readonly HashSet<long> RemovedGameObjectFileIds = new HashSet<long>();
+
             public readonly List<MissingEntry> Missing = new List<MissingEntry>();
 
             public bool IsTransform => ClassId == TransformClassId || ClassId == RectTransformClassId;
@@ -471,11 +501,14 @@ namespace Hidano.MissingReferenceFinder.Editor
             {
                 foreach (var entry in doc.Missing)
                 {
-                    // 存在しないプロパティへのオーバーライドは Unity が適用しない (Inspector にも出ない) ので、ビルドは止めずに警告のみ
-                    if (context.IsUnusedOverride(doc, entry))
+                    // 存在しない / 削除済みの対象へのオーバーライドは Unity が適用しない (Inspector にも出ない) ので、ビルドは止めずに警告のみ
+                    var unusedReason = context.GetUnusedOverrideReason(doc, entry);
+                    if (unusedReason != UnusedOverrideReason.None)
                     {
                         unusedOverrideCount++;
-                        Debug.LogWarning(context.BuildUnusedOverrideReport(doc, entry), context.GetContextObject(doc, entry));
+                        Debug.LogWarning(
+                            context.BuildUnusedOverrideReport(doc, entry, unusedReason),
+                            context.GetContextObject(doc, entry));
                         continue;
                     }
 
@@ -565,7 +598,7 @@ namespace Hidano.MissingReferenceFinder.Editor
                         var propertyPath = ModificationPropertyPathRegex.Match(line);
                         if (propertyPath.Success)
                         {
-                            modificationPropertyPath = propertyPath.Groups[1].Value.Trim();
+                            modificationPropertyPath = UnquoteYamlScalar(propertyPath.Groups[1].Value);
                         }
 
                         if (modificationPropertyPath == "m_Name")
@@ -573,7 +606,7 @@ namespace Hidano.MissingReferenceFinder.Editor
                             var value = ModificationValueRegex.Match(line);
                             if (value.Success)
                             {
-                                current.NameOverrides[modificationTarget] = value.Groups[1].Value.Trim();
+                                current.NameOverrides[modificationTarget] = UnquoteYamlScalar(value.Groups[1].Value);
                             }
                         }
 
@@ -625,6 +658,18 @@ namespace Hidano.MissingReferenceFinder.Editor
                 pathTracker.Feed(line);
                 var key = pathTracker.LeafKey;
 
+                if (current.ClassId == PrefabInstanceClassId &&
+                    (key == RemovedComponentsKey || key == RemovedGameObjectsKey))
+                {
+                    var removed = RemovedObjectItemRegex.Match(line);
+                    if (removed.Success)
+                    {
+                        var removedFileId = long.Parse(removed.Groups[1].Value);
+                        (key == RemovedComponentsKey ? current.RemovedComponentFileIds : current.RemovedGameObjectFileIds)
+                            .Add(removedFileId);
+                    }
+                }
+
                 if (IgnoredKeys.Contains(key))
                 {
                     continue;
@@ -643,7 +688,7 @@ namespace Hidano.MissingReferenceFinder.Editor
                     continue;
                 }
 
-                if (!string.IsNullOrEmpty(AssetDatabase.GUIDToAssetPath(guid)))
+                if (AssetExists(guid))
                 {
                     continue;
                 }
@@ -695,6 +740,42 @@ namespace Hidano.MissingReferenceFinder.Editor
             return documents;
         }
 
+        /// <summary>
+        /// YAML スカラーのクォートを外す。Unity は "[" などを含む値をクォートして書く
+        /// (例: propertyPath: 'm_Materials.Array.data[0]')。
+        /// </summary>
+        private static string UnquoteYamlScalar(string value)
+        {
+            value = value.Trim();
+            if (value.Length >= 2)
+            {
+                if (value[0] == '\'' && value[value.Length - 1] == '\'')
+                {
+                    // シングルクォート内では '' が ' のエスケープ
+                    return value.Substring(1, value.Length - 2).Replace("''", "'");
+                }
+
+                if (value[0] == '"' && value[value.Length - 1] == '"')
+                {
+                    return value.Substring(1, value.Length - 2).Replace("\\\"", "\"").Replace("\\\\", "\\");
+                }
+            }
+
+            return value;
+        }
+
+        /// <summary>
+        /// GUID のアセットがプロジェクト内に実在するか。
+        /// GUIDToAssetPath は削除済みアセットのパスも Editor を再起動するまで返し続けるため、
+        /// OnlyExistingAssets で逆引きして実在を確かめる。
+        /// </summary>
+        private static bool AssetExists(string guid)
+        {
+            var path = AssetDatabase.GUIDToAssetPath(guid);
+            return !string.IsNullOrEmpty(path) &&
+                   !string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(path, AssetPathToGUIDOptions.OnlyExistingAssets));
+        }
+
         /// <summary>元 Prefab が消えている PrefabInstance では、同じ GUID を指すオーバーライド報告を m_SourcePrefab の 1 件に畳む。</summary>
         private static void FinalizeDocument(DocumentInfo doc)
         {
@@ -731,6 +812,10 @@ namespace Hidano.MissingReferenceFinder.Editor
             {
                 public string AssetPath;
                 public GameObject Root;
+
+                /// <summary>LoadAllAssetsAtPath が null を返したオブジェクト (Missing Script のコンポーネントなど) があったか。</summary>
+                public bool HasUnresolvedObjects;
+
                 public readonly Dictionary<long, Object> ObjectsById = new Dictionary<long, Object>();
                 public readonly Dictionary<long, GameObject> GameObjectsById = new Dictionary<long, GameObject>();
             }
@@ -745,6 +830,21 @@ namespace Hidano.MissingReferenceFinder.Editor
             public static string GetPath(string guid)
             {
                 return Get(guid)?.AssetPath;
+            }
+
+            /// <summary>
+            /// 元 Prefab 内に <paramref name="localId"/> のオブジェクトが存在しないと言い切れるか。
+            /// 元 Prefab を読めない場合や、解決できないオブジェクト (Missing Script など) を含む場合は判定できないので false。
+            /// </summary>
+            public static bool IsDefinitelyAbsent(string guid, long localId)
+            {
+                var info = Get(guid);
+                if (info == null || info.Root == null || info.HasUnresolvedObjects)
+                {
+                    return false;
+                }
+
+                return !info.ObjectsById.ContainsKey(localId);
             }
 
             /// <summary>Prefab 内の fileID からオブジェクトを取得する。</summary>
@@ -812,7 +912,7 @@ namespace Hidano.MissingReferenceFinder.Editor
                 // 元 Prefab は .prefab のほか、モデル (.fbx) の場合もある
                 Info info = null;
                 var path = AssetDatabase.GUIDToAssetPath(guid);
-                if (!string.IsNullOrEmpty(path))
+                if (AssetExists(guid))
                 {
                     info = new Info
                     {
@@ -825,6 +925,7 @@ namespace Hidano.MissingReferenceFinder.Editor
                         // スクリプトが Missing のコンポーネントは null で返る
                         if (obj == null)
                         {
+                            info.HasUnresolvedObjects = true;
                             continue;
                         }
 
@@ -1044,28 +1145,49 @@ namespace Hidano.MissingReferenceFinder.Editor
             }
 
             /// <summary>
-            /// PrefabInstance のオーバーライドが、元 Prefab のコンポーネントに存在しないプロパティを指しているか。
-            /// フィールド名の変更 (例: Cinemachine 3 の CinemachineVolumeSettings で FocusTarget → m_FocusTarget) や
-            /// フィールド削除で取り残されたオーバーライドは Unity が適用せず Inspector にも表示されないため、
+            /// PrefabInstance のオーバーライドが Unity に適用されない (= 未使用) ものかを判定し、その理由を返す。
+            /// 以下のオーバーライドは Unity が適用せず Inspector にも表示されないため、
             /// Inspector から設定し直しても消えず、参照先が消えたアセットでも実害がない。
-            /// 判定できない場合 (コンポーネントを読めない / 配列要素 / SerializeReference) は false (= Missing 扱い) にする。
+            /// - 対象コンポーネントに存在しないプロパティ (フィールド名の変更・削除。例: Cinemachine 3 の
+            ///   CinemachineVolumeSettings で FocusTarget → m_FocusTarget)
+            /// - 元 Prefab から削除されたコンポーネント / GameObject
+            /// - インスタンス側で Remove Component されたコンポーネント、削除された GameObject (とその子) 上のもの
+            /// 判定できない場合 (元 Prefab を読めない / Missing Script を含む / SerializeReference) は None (= Missing 扱い) にする。
             /// </summary>
-            public bool IsUnusedOverride(DocumentInfo doc, MissingEntry entry)
+            public UnusedOverrideReason GetUnusedOverrideReason(DocumentInfo doc, MissingEntry entry)
             {
                 if (doc.ClassId != PrefabInstanceClassId || entry.Key == SourcePrefabKey || entry.TargetFileId == 0)
                 {
-                    return false;
+                    return UnusedOverrideReason.None;
                 }
 
-                if (!(PrefabAssetCache.GetObject(doc.SourcePrefabGuid, entry.TargetFileId) is Component target))
+                if (doc.RemovedComponentFileIds.Contains(entry.TargetFileId))
                 {
-                    return false;
+                    return UnusedOverrideReason.ComponentRemovedOnInstance;
+                }
+
+                var targetObject = PrefabAssetCache.GetObject(doc.SourcePrefabGuid, entry.TargetFileId);
+                if (targetObject == null)
+                {
+                    return PrefabAssetCache.IsDefinitelyAbsent(doc.SourcePrefabGuid, entry.TargetFileId)
+                        ? UnusedOverrideReason.TargetNotInSourcePrefab
+                        : UnusedOverrideReason.None;
+                }
+
+                if (IsUnderRemovedGameObject(doc, targetObject))
+                {
+                    return UnusedOverrideReason.GameObjectRemovedOnInstance;
+                }
+
+                if (!(targetObject is Component target))
+                {
+                    return UnusedOverrideReason.None;
                 }
 
                 var propertyPath = entry.Key;
                 if (propertyPath.StartsWith("managedReferences", StringComparison.Ordinal))
                 {
-                    return false;
+                    return UnusedOverrideReason.None;
                 }
 
                 // 配列要素はインスタンス側でサイズが拡張されている場合があるため、配列プロパティ自体の存在だけを確認する
@@ -1078,35 +1200,120 @@ namespace Hidano.MissingReferenceFinder.Editor
                 try
                 {
                     using var serializedObject = new SerializedObject(target);
-                    return serializedObject.FindProperty(propertyPath) == null;
+                    return serializedObject.FindProperty(propertyPath) == null
+                        ? UnusedOverrideReason.PropertyNotFound
+                        : UnusedOverrideReason.None;
                 }
                 catch (Exception)
                 {
-                    return false;
+                    return UnusedOverrideReason.None;
                 }
             }
 
-            public string BuildUnusedOverrideReport(DocumentInfo instance, MissingEntry entry)
+            /// <summary>対象オブジェクトの GameObject またはその親が、インスタンス側で削除 (m_RemovedGameObjects) されているか。</summary>
+            private static bool IsUnderRemovedGameObject(DocumentInfo instance, Object targetObject)
             {
-                var targetComponent = (Component)PrefabAssetCache.GetObject(instance.SourcePrefabGuid, entry.TargetFileId);
-                AssetDatabase.TryGetGUIDAndLocalFileIdentifier(targetComponent.gameObject, out _, out long gameObjectLocalId);
-                var ownerPath = GetPrefabInstanceObjectPath(instance, gameObjectLocalId, 0);
-                var typeName = targetComponent.GetType().Name;
+                if (instance.RemovedGameObjectFileIds.Count == 0)
+                {
+                    return false;
+                }
+
+                var gameObject = targetObject switch
+                {
+                    GameObject go => go,
+                    Component component => component.gameObject,
+                    _ => null,
+                };
+
+                var segments = PrefabAssetCache.GetPathSegments(gameObject);
+                if (segments == null)
+                {
+                    return false;
+                }
+
+                foreach (var (id, _) in segments)
+                {
+                    if (instance.RemovedGameObjectFileIds.Contains(id))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            public string BuildUnusedOverrideReport(DocumentInfo instance, MissingEntry entry, UnusedOverrideReason reason)
+            {
+                var targetObject = PrefabAssetCache.GetObject(instance.SourcePrefabGuid, entry.TargetFileId);
+                var targetGameObject = targetObject switch
+                {
+                    GameObject go => go,
+                    Component component => component.gameObject,
+                    _ => null,
+                };
+
+                string ownerPath;
+                if (targetGameObject != null)
+                {
+                    AssetDatabase.TryGetGUIDAndLocalFileIdentifier(targetGameObject, out _, out long gameObjectLocalId);
+                    ownerPath = GetPrefabInstanceObjectPath(instance, gameObjectLocalId, 0);
+                }
+                else
+                {
+                    ownerPath = GetPrefabInstanceObjectPath(instance, 0, 0) + $"/(&{entry.TargetFileId})";
+                }
+
+                var typeName = targetObject != null ? targetObject.GetType().Name : $"コンポーネント &{entry.TargetFileId}";
                 var sourcePrefabPath = PrefabAssetCache.GetPath(instance.SourcePrefabGuid) ?? instance.SourcePrefabGuid;
                 var location = _isScene
-                    ? $"シーン {_fileLabel} を開き、Hierarchy で上記 Prefab インスタンスを右クリック"
-                    : $"Prefab {_fileLabel} を開き、Hierarchy で上記 Prefab インスタンスを右クリック";
+                    ? $"シーン {_fileLabel} を開き、Hierarchy で上記 Prefab インスタンスのルートを右クリック"
+                    : $"Prefab {_fileLabel} を開き、Hierarchy で上記 Prefab インスタンスのルートを右クリック";
+
+                // Remove Unused Overrides は「存在しない対象 / プロパティ」へのオーバーライドを削除する。
+                // インスタンス側で削除したコンポーネント / GameObject へのオーバーライドは削除されないが、
+                // Missing の参照が None に置き換わるのでこの警告は出なくなる (Unity 6000.0 で確認)。
+                var fix = $"対処: {location} → Prefab → Remove Unused Overrides";
+                string summary;
+                string detail;
+                switch (reason)
+                {
+                    case UnusedOverrideReason.PropertyNotFound:
+                        summary = "存在しないプロパティへのオーバーライド";
+                        detail = $"プロパティ: {entry.Key} は {typeName} に存在しません (フィールド名の変更・削除で取り残されたオーバーライド)";
+                        fix += " でファイルから削除できます。";
+                        break;
+                    case UnusedOverrideReason.TargetNotInSourcePrefab:
+                        summary = "元 Prefab から削除された対象へのオーバーライド";
+                        detail = $"対象: fileID {entry.TargetFileId} のオブジェクトは元 Prefab {sourcePrefabPath} に存在しません" +
+                                 " (元 Prefab でコンポーネント / GameObject を削除した際に取り残されたオーバーライド)";
+                        fix += " でファイルから削除できます。";
+                        break;
+                    case UnusedOverrideReason.ComponentRemovedOnInstance:
+                        summary = "インスタンス側で削除したコンポーネントへのオーバーライド";
+                        detail = $"対象: {typeName} はこのインスタンスで Remove Component されています" +
+                                 " (削除前に設定したオーバーライドが取り残されたもの)";
+                        fix += " を実行すると、オーバーライド自体は残りますが参照が None に置き換わり、この警告は出なくなります。";
+                        break;
+                    case UnusedOverrideReason.GameObjectRemovedOnInstance:
+                        summary = "インスタンス側で削除した GameObject 上のオーバーライド";
+                        detail = "対象: 上記 GameObject (またはその親) はこのインスタンスで削除されています" +
+                                 " (削除前に設定したオーバーライドが取り残されたもの)";
+                        fix += " を実行すると、オーバーライド自体は残りますが参照が None に置き換わり、この警告は出なくなります。";
+                        break;
+                    default:
+                        throw new ArgumentOutOfRangeException(nameof(reason), reason, null);
+                }
 
                 return Compose(
-                    $"[Unused Override] {_fileLabel} | {ownerPath} | {typeName} | {entry.Key} (存在しないプロパティへのオーバーライド)",
+                    $"[Unused Override] {_fileLabel} | {ownerPath} | {typeName} | {entry.Key} ({summary})",
                     "ファイル: " + _assetPath,
                     DescribeUsedBy(),
                     $"GameObject: {ownerPath} (Prefab {sourcePrefabPath} のインスタンス)",
                     "コンポーネント: " + typeName,
-                    $"プロパティ: {entry.Key} は {typeName} に存在しません (フィールド名の変更・削除で取り残されたオーバーライド)",
+                    detail,
                     DescribeGuid(entry.Guid),
                     "影響: このオーバーライドは Unity に適用されず Inspector にも表示されないため、ビルドは止めません。",
-                    $"対処: {location} → Prefab → Remove Unused Overrides でファイルから削除できます。");
+                    fix);
             }
 
             private string OpenInstruction => _isScene
@@ -1282,11 +1489,11 @@ namespace Hidano.MissingReferenceFinder.Editor
                         return null;
                     }
 
+                    // "PPtr<$Transform>" (スクリプトのフィールド) / "PPtr<Material>" (組み込み型) から型名だけを取り出す
                     var typeName = property.type;
-                    // "PPtr<$Transform>" のような表記から型名だけを取り出す
-                    if (typeName.StartsWith("PPtr<$") && typeName.EndsWith(">"))
+                    if (typeName.StartsWith("PPtr<", StringComparison.Ordinal) && typeName.EndsWith(">", StringComparison.Ordinal))
                     {
-                        typeName = typeName.Substring(6, typeName.Length - 7);
+                        typeName = typeName.Substring(5, typeName.Length - 6).TrimStart('$');
                     }
 
                     return typeName;

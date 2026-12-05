@@ -26,12 +26,10 @@ namespace Hidano.MissingReferenceFinder.Editor.TimelineBindings
     /// 崩しうるため、ここでは末尾への追加のみを行う。Prefab インスタンス上の PlayableDirector は
     /// 元 Prefab 側で処理されるので対象外 (インスタンス側に追加すると不要なオーバーライドになる)。
     ///
-    /// 有効/無効はメニュー (Tools/Hidano/Fill Timeline Binding Entries On Save) で切り替えられる。
+    /// 有効/無効はメニュー (Tools/Hidano/MissingReferenceFinder/Fill Timeline Binding Entries On Save) で切り替えられる。
     /// </summary>
     public sealed class TimelineBindingEntryFiller : AssetPostprocessor
     {
-        private const string ToggleMenuPath = "Tools/Hidano/Fill Timeline Binding Entries On Save";
-        private const string RunMenuPath = "Tools/Hidano/Fill Timeline Binding Entries In All Prefabs";
         private const string EditorPrefsKey = "Hidano.TimelineBindingEntryFiller.Enabled";
         private const string LogPrefix = "[TimelineBindingEntryFiller]";
 
@@ -50,21 +48,21 @@ namespace Hidano.MissingReferenceFinder.Editor.TimelineBindings
             set => EditorPrefs.SetBool(EditorPrefsKey, value);
         }
 
-        [MenuItem(ToggleMenuPath)]
+        [MenuItem(MenuPaths.TimelineBindingToggle, false, MenuPaths.TimelineBindingTogglePriority)]
         private static void ToggleEnabled()
         {
             Enabled = !Enabled;
         }
 
-        [MenuItem(ToggleMenuPath, true)]
+        [MenuItem(MenuPaths.TimelineBindingToggle, true, MenuPaths.TimelineBindingTogglePriority)]
         private static bool ToggleEnabledValidate()
         {
-            Menu.SetChecked(ToggleMenuPath, Enabled);
+            Menu.SetChecked(MenuPaths.TimelineBindingToggle, Enabled);
             return true;
         }
 
         /// <summary>保存を待たずに、Timeline を参照する全 Prefab と開いているシーンに同じ処理を行う。</summary>
-        [MenuItem(RunMenuPath)]
+        [MenuItem(MenuPaths.TimelineBindingRun, false, MenuPaths.TimelineBindingRunPriority)]
         private static void RunManually()
         {
             var addedCount = Fill(_ => true);
