@@ -1,5 +1,7 @@
 # プロジェクトセットアップガイド
 
+> **Missing Reference Finder (このリポジトリで開発しているツール) の使い方は [unity-missing-reference-finder/Assets/MissingReferenceFinder/README.md](unity-missing-reference-finder/Assets/MissingReferenceFinder/README.md) を参照してください。** 以下はリポジトリ (Unity プロジェクトテンプレート) のセットアップ手順です。
+
 このリポジトリは Unity プロジェクトテンプレートから生成され、GitHub Actions によって自動初期化されています (設定済みプロジェクトのリネーム・Unity バージョン固定)。
 
 リポジトリ直下の各ディレクトリがそれぞれ独立した Unity プロジェクトです。生成時には、テンプレートに同梱された設定済みプロジェクト (パッケージ構成・ProjectSettings・URP 設定込み) がリポジトリ名にリネームされて 1 つ配置されています (ProjectSettings の productName もリポジトリ名に設定済み)。**最初のプロジェクトはこの自動作成分で足りるため、Add Another Project を実行する必要はありません** (名前どおり、2 つ目以降を増やすためのものです)。
