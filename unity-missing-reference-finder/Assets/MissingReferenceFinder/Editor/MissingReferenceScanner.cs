@@ -229,11 +229,11 @@ namespace Hidano.MissingReferenceFinder.Editor
 
         private static string FormatMessage(string kind, Component component, SerializedProperty property)
         {
+            // "PPtr<$Transform>" (スクリプトのフィールド) / "PPtr<Material>" (組み込み型) から型名だけを取り出す
             var typeName = property.type;
-            // "PPtr<$Transform>" のような表記から型名だけを取り出す
-            if (typeName.StartsWith("PPtr<$") && typeName.EndsWith(">"))
+            if (typeName.StartsWith("PPtr<") && typeName.EndsWith(">"))
             {
-                typeName = typeName.Substring(6, typeName.Length - 7);
+                typeName = typeName.Substring(5, typeName.Length - 6).TrimStart('$');
             }
 
             return $"[{kind}] {GetHierarchyPath(component.gameObject)} <{component.GetType().Name}> " +

@@ -9,13 +9,11 @@ namespace Hidano.MissingReferenceFinder.Editor
     /// </summary>
     public sealed class MissingReferenceFinderWindow : EditorWindow
     {
-        private const string MenuPath = "Tools/Hidano/Missing Reference Finder";
-
         [SerializeField] private bool _reportNone = true;
         [SerializeField] private bool _monoBehaviourOnly = true;
         [SerializeField] private bool _includeInactive = true;
 
-        [MenuItem(MenuPath)]
+        [MenuItem(MenuPaths.OpenWindow, false, MenuPaths.OpenWindowPriority)]
         private static void Open()
         {
             var window = GetWindow<MissingReferenceFinderWindow>();
