@@ -8,7 +8,9 @@ namespace Hidano.MissingReferenceFinder.Editor
 {
     /// <summary>
     /// シーン内のコンポーネントを走査し、Serialize されたオブジェクト参照の Missing / None を Console に出力する。
-    /// ログは 1 パラメータ 1 行で出力し、context に GameObject を渡すので Console でクリックすると Hierarchy 上でハイライトされる。
+    /// あわせて UnityEvent の関数参照切れと、コンポーネントが参照するマテリアルのテクスチャ参照切れも検出する。
+    /// ログは 1 パラメータ 1 行で出力し、context に GameObject (マテリアルの場合はマテリアル) を渡すので
+    /// Console でクリックすると Hierarchy / Project 上でハイライトされる。
     /// <see cref="MissingReferenceFinderWindow"/> から呼び出す。
     /// ビルド時のチェックはシーンファイルを直接読む <see cref="MissingReferenceBuildCheck"/> が担当する。
     /// </summary>
@@ -25,6 +27,12 @@ namespace Hidano.MissingReferenceFinder.Editor
             /// <summary>非アクティブな GameObject も対象にするか。</summary>
             public bool IncludeInactive;
 
+            /// <summary>
+            /// コンポーネントが参照するマテリアルのテクスチャも検査するか。
+            /// <see cref="MonoBehaviourOnly"/> に関わらず Renderer などの組み込みコンポーネントが参照するマテリアルも対象にする。
+            /// </summary>
+            public bool CheckMaterials;
+
             /// <summary>進捗バーを表示するか。</summary>
             public bool ShowProgressBar;
         }
@@ -34,16 +42,27 @@ namespace Hidano.MissingReferenceFinder.Editor
             public int ComponentCount;
             public int MissingCount;
             public int MissingScriptCount;
+            public int MissingFunctionCount;
+            public int MaterialCount;
+            public int MissingTextureCount;
+
+            /// <summary>シェーダーが使っていないプロパティのテクスチャ参照切れ (警告のみ)。</summary>
+            public int UnusedTextureCount;
+
             public int NoneCount;
 
-            /// <summary>Missing 参照または Missing Script が 1 件でもあれば true。</summary>
-            public bool HasMissing => MissingCount > 0 || MissingScriptCount > 0;
+            /// <summary>Missing 参照・Missing Script・関数参照切れ・テクスチャ参照切れが 1 件でもあれば true。</summary>
+            public bool HasMissing => MissingCount > 0 || MissingScriptCount > 0 || MissingFunctionCount > 0 || MissingTextureCount > 0;
 
             public void Add(in Result other)
             {
                 ComponentCount += other.ComponentCount;
                 MissingCount += other.MissingCount;
                 MissingScriptCount += other.MissingScriptCount;
+                MissingFunctionCount += other.MissingFunctionCount;
+                MaterialCount += other.MaterialCount;
+                MissingTextureCount += other.MissingTextureCount;
+                UnusedTextureCount += other.UnusedTextureCount;
                 NoneCount += other.NoneCount;
             }
         }
@@ -61,10 +80,14 @@ namespace Hidano.MissingReferenceFinder.Editor
             "m_EditorClassIdentifier",
         };
 
+        private const string PersistentCallsSuffix = ".m_PersistentCalls.m_Calls";
+        private const string TexEnvsPath = "m_SavedProperties.m_TexEnvs";
+
         /// <summary>現在ロードされている全シーンを走査する。</summary>
         public static Result ScanLoadedScenes(in Options options)
         {
             var total = new Result();
+            var materials = new Dictionary<Material, GameObject>();
             try
             {
                 for (var sceneIndex = 0; sceneIndex < SceneManager.sceneCount; sceneIndex++)
@@ -75,8 +98,10 @@ namespace Hidano.MissingReferenceFinder.Editor
                         continue;
                     }
 
-                    total.Add(ScanScene(scene, options));
+                    total.Add(ScanSceneComponents(scene, options, materials));
                 }
+
+                total.Add(ScanMaterials(materials, options));
             }
             finally
             {
@@ -92,48 +117,12 @@ namespace Hidano.MissingReferenceFinder.Editor
         /// <summary>指定したシーンを走査する。</summary>
         public static Result ScanScene(Scene scene, in Options options)
         {
-            var result = new Result();
-            var roots = scene.GetRootGameObjects();
-
+            var materials = new Dictionary<Material, GameObject>();
             try
             {
-                for (var rootIndex = 0; rootIndex < roots.Length; rootIndex++)
-                {
-                    var root = roots[rootIndex];
-                    if (options.ShowProgressBar)
-                    {
-                        EditorUtility.DisplayProgressBar(
-                            "Missing Reference Finder",
-                            $"{scene.name} : {root.name}",
-                            (float)rootIndex / roots.Length);
-                    }
-
-                    var components = root.GetComponentsInChildren<Component>(true);
-                    foreach (var component in components)
-                    {
-                        // component が null なのはスクリプト自体が Missing になっているケース。
-                        // GetComponentsInChildren では所属 GameObject を辿れないため、GameObject 単位で別途検出する。
-                        if (component == null)
-                        {
-                            continue;
-                        }
-
-                        if (!options.IncludeInactive && !component.gameObject.activeInHierarchy)
-                        {
-                            continue;
-                        }
-
-                        if (options.MonoBehaviourOnly && !(component is MonoBehaviour))
-                        {
-                            continue;
-                        }
-
-                        result.ComponentCount++;
-                        ScanComponent(component, options.ReportNone, ref result);
-                    }
-
-                    result.MissingScriptCount += ReportMissingScripts(root);
-                }
+                var result = ScanSceneComponents(scene, options, materials);
+                result.Add(ScanMaterials(materials, options));
+                return result;
             }
             finally
             {
@@ -142,17 +131,27 @@ namespace Hidano.MissingReferenceFinder.Editor
                     EditorUtility.ClearProgressBar();
                 }
             }
-
-            return result;
         }
 
         public static string FormatSummary(string prefix, in Result result, bool includeNone)
         {
             var summary = new StringBuilder();
             summary.Append(prefix).Append(" 検査完了: ");
-            summary.Append(result.ComponentCount).Append(" コンポーネント / Missing ");
-            summary.Append(result.MissingCount).Append(" 件 / Missing Script ");
-            summary.Append(result.MissingScriptCount).Append(" 件");
+            summary.Append(result.ComponentCount).Append(" コンポーネント");
+            if (result.MaterialCount > 0)
+            {
+                summary.Append(" / ").Append(result.MaterialCount).Append(" マテリアル");
+            }
+
+            summary.Append(" / Missing ").Append(result.MissingCount).Append(" 件");
+            summary.Append(" / Missing Script ").Append(result.MissingScriptCount).Append(" 件");
+            summary.Append(" / Missing Function ").Append(result.MissingFunctionCount).Append(" 件");
+            summary.Append(" / Missing Texture ").Append(result.MissingTextureCount).Append(" 件");
+            if (result.UnusedTextureCount > 0)
+            {
+                summary.Append(" / 未使用プロパティのテクスチャ参照切れ ").Append(result.UnusedTextureCount).Append(" 件 (警告)");
+            }
+
             if (includeNone)
             {
                 summary.Append(" / None ").Append(result.NoneCount).Append(" 件");
@@ -161,9 +160,67 @@ namespace Hidano.MissingReferenceFinder.Editor
             return summary.ToString();
         }
 
-        private static void ScanComponent(Component component, bool reportNone, ref Result result)
+        /// <summary>シーン内のコンポーネントを走査し、参照されているマテリアルを <paramref name="materials"/> に集める。</summary>
+        private static Result ScanSceneComponents(Scene scene, in Options options, Dictionary<Material, GameObject> materials)
         {
-            var serializedObject = new SerializedObject(component);
+            var result = new Result();
+            var roots = scene.GetRootGameObjects();
+
+            for (var rootIndex = 0; rootIndex < roots.Length; rootIndex++)
+            {
+                var root = roots[rootIndex];
+                if (options.ShowProgressBar)
+                {
+                    EditorUtility.DisplayProgressBar(
+                        "Missing Reference Finder",
+                        $"{scene.name} : {root.name}",
+                        (float)rootIndex / roots.Length);
+                }
+
+                var components = root.GetComponentsInChildren<Component>(true);
+                foreach (var component in components)
+                {
+                    // component が null なのはスクリプト自体が Missing になっているケース。
+                    // GetComponentsInChildren では所属 GameObject を辿れないため、GameObject 単位で別途検出する。
+                    if (component == null)
+                    {
+                        continue;
+                    }
+
+                    if (!options.IncludeInactive && !component.gameObject.activeInHierarchy)
+                    {
+                        continue;
+                    }
+
+                    // MonoBehaviour のみの場合も、マテリアルは Renderer などの組み込みコンポーネントから集める
+                    var reportReferences = !options.MonoBehaviourOnly || component is MonoBehaviour;
+                    if (!reportReferences && !options.CheckMaterials)
+                    {
+                        continue;
+                    }
+
+                    if (reportReferences)
+                    {
+                        result.ComponentCount++;
+                    }
+
+                    ScanComponent(component, reportReferences, options.ReportNone, options.CheckMaterials ? materials : null, ref result);
+                }
+
+                result.MissingScriptCount += ReportMissingScripts(root);
+            }
+
+            return result;
+        }
+
+        private static void ScanComponent(
+            Component component,
+            bool reportReferences,
+            bool reportNone,
+            Dictionary<Material, GameObject> materials,
+            ref Result result)
+        {
+            using var serializedObject = new SerializedObject(component);
             var property = serializedObject.GetIterator();
 
             var enterChildren = true;
@@ -177,6 +234,11 @@ namespace Hidano.MissingReferenceFinder.Editor
                     enterChildren = false;
                 }
 
+                if (reportReferences && property.isArray && property.propertyPath.EndsWith(PersistentCallsSuffix))
+                {
+                    ScanPersistentCalls(component, property, reportNone, ref result);
+                }
+
                 if (property.propertyType != SerializedPropertyType.ObjectReference)
                 {
                     continue;
@@ -187,7 +249,18 @@ namespace Hidano.MissingReferenceFinder.Editor
                     continue;
                 }
 
-                if (property.objectReferenceValue != null)
+                var value = property.objectReferenceValue;
+                if (value != null)
+                {
+                    if (materials != null && value is Material material && !materials.ContainsKey(material))
+                    {
+                        materials.Add(material, component.gameObject);
+                    }
+
+                    continue;
+                }
+
+                if (!reportReferences)
                 {
                     continue;
                 }
@@ -204,6 +277,126 @@ namespace Hidano.MissingReferenceFinder.Editor
                     result.NoneCount++;
                     Debug.LogWarning(FormatMessage("None", component, property), component.gameObject);
                 }
+            }
+        }
+
+        /// <summary>UnityEvent の m_PersistentCalls.m_Calls を走査し、呼び出し先の関数が存在しないものを報告する。</summary>
+        private static void ScanPersistentCalls(Component component, SerializedProperty calls, bool reportNone, ref Result result)
+        {
+            var eventPath = calls.propertyPath.Substring(0, calls.propertyPath.Length - PersistentCallsSuffix.Length);
+            var eventType = SerializedFieldUtility.GetFieldType(component.GetType(), eventPath);
+            var eventLabel = SerializedFieldUtility.ToDisplayPath(eventPath);
+
+            for (var i = 0; i < calls.arraySize; i++)
+            {
+                var call = calls.GetArrayElementAtIndex(i);
+                var target = call.FindPropertyRelative("m_Target")?.objectReferenceValue;
+
+                // 呼び出し先が None / Missing の場合は通常の参照チェックで報告される
+                if (target == null)
+                {
+                    continue;
+                }
+
+                var data = new SerializedFieldUtility.PersistentCallData
+                {
+                    TargetType = target.GetType(),
+                    MethodName = call.FindPropertyRelative("m_MethodName")?.stringValue,
+                    Mode = call.FindPropertyRelative("m_Mode")?.intValue ?? -1,
+                    ObjectArgumentTypeName = call.FindPropertyRelative("m_Arguments.m_ObjectArgumentAssemblyTypeName")?.stringValue,
+                    EventType = eventType,
+                };
+
+                if (string.IsNullOrEmpty(data.MethodName))
+                {
+                    if (reportNone)
+                    {
+                        result.NoneCount++;
+                        Debug.LogWarning(
+                            $"[None] {GetHierarchyPath(component.gameObject)} <{component.GetType().Name}> " +
+                            $"{eventLabel}[{i}] の関数が未設定です (No Function)",
+                            component.gameObject);
+                    }
+
+                    continue;
+                }
+
+                if (!SerializedFieldUtility.IsMissingFunction(data))
+                {
+                    continue;
+                }
+
+                result.MissingFunctionCount++;
+                Debug.LogError(
+                    $"[Missing Function] {GetHierarchyPath(component.gameObject)} <{component.GetType().Name}> " +
+                    $"{eventLabel}[{i}] → {SerializedFieldUtility.DescribeFunction(data)} が {DescribeObject(target)} に存在しません",
+                    component.gameObject);
+            }
+        }
+
+        /// <summary>マテリアルの保存済みテクスチャを走査し、参照先が消えているものを報告する。</summary>
+        private static Result ScanMaterials(Dictionary<Material, GameObject> materials, in Options options)
+        {
+            var result = new Result();
+            var index = 0;
+            foreach (var pair in materials)
+            {
+                var material = pair.Key;
+                if (options.ShowProgressBar)
+                {
+                    EditorUtility.DisplayProgressBar("Missing Reference Finder", material.name, (float)index++ / materials.Count);
+                }
+
+                result.MaterialCount++;
+                ScanMaterial(material, pair.Value, ref result);
+            }
+
+            return result;
+        }
+
+        private static void ScanMaterial(Material material, GameObject firstUser, ref Result result)
+        {
+            using var serializedObject = new SerializedObject(material);
+            var texEnvs = serializedObject.FindProperty(TexEnvsPath);
+            if (texEnvs == null || !texEnvs.isArray)
+            {
+                return;
+            }
+
+            var materialPath = AssetDatabase.GetAssetPath(material);
+            var materialLabel = string.IsNullOrEmpty(materialPath) ? material.name : materialPath;
+            var shaderName = material.shader != null ? material.shader.name : "シェーダーなし";
+            var usedBy = firstUser != null ? $" (使用箇所の例: {GetHierarchyPath(firstUser)})" : string.Empty;
+
+            for (var i = 0; i < texEnvs.arraySize; i++)
+            {
+                var element = texEnvs.GetArrayElementAtIndex(i);
+                var propertyName = element.FindPropertyRelative("first")?.stringValue;
+                var texture = element.FindPropertyRelative("second.m_Texture");
+                if (texture == null || texture.objectReferenceValue != null || texture.objectReferenceInstanceIDValue == 0)
+                {
+                    continue;
+                }
+
+                var propertyLabel = SerializedFieldUtility.DescribeMaterialProperty(material, propertyName);
+                if (SerializedFieldUtility.IsUnusedMaterialProperty(material, propertyName))
+                {
+                    // シェーダー切り替え前のプロパティ。Inspector に表示されず描画にも使われないので警告のみ
+                    result.UnusedTextureCount++;
+                    Debug.LogWarning(
+                        $"[Unused Material Property] {materialLabel} <{shaderName}> {propertyLabel} のテクスチャが見つかりません" +
+                        $" (現在のシェーダーでは使われないプロパティのため影響はありません){usedBy}",
+                        material);
+                    continue;
+                }
+
+                var hidden = SerializedFieldUtility.IsHiddenMaterialProperty(material, propertyName)
+                    ? " ※Inspector 非表示のプロパティ"
+                    : string.Empty;
+                result.MissingTextureCount++;
+                Debug.LogError(
+                    $"[Missing Texture] {materialLabel} <{shaderName}> {propertyLabel}{hidden} のテクスチャが見つかりません{usedBy}",
+                    material);
             }
         }
 
@@ -238,6 +431,23 @@ namespace Hidano.MissingReferenceFinder.Editor
 
             return $"[{kind}] {GetHierarchyPath(component.gameObject)} <{component.GetType().Name}> " +
                    $"{property.propertyPath} ({typeName})";
+        }
+
+        /// <summary>UnityEvent の呼び出し先の表示用文字列。</summary>
+        private static string DescribeObject(Object target)
+        {
+            switch (target)
+            {
+                case GameObject go when go.scene.IsValid():
+                    return $"{GetHierarchyPath(go)} <GameObject>";
+                case Component component when component.gameObject.scene.IsValid():
+                    return $"{GetHierarchyPath(component.gameObject)} <{component.GetType().Name}>";
+                default:
+                {
+                    var path = AssetDatabase.GetAssetPath(target);
+                    return $"{(string.IsNullOrEmpty(path) ? target.name : path)} <{target.GetType().Name}>";
+                }
+            }
         }
 
         private static string GetHierarchyPath(GameObject gameObject)
