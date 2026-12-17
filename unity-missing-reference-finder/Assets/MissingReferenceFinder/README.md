@@ -23,20 +23,32 @@ Unity プロジェクトの Missing 参照 (参照先アセットが消えた参
 ## Missing Reference Finder ウィンドウ
 
 現在開いている全シーンのコンポーネントを走査し、Missing / None の参照を Console に出力します。
-Console のログをクリックすると、該当 GameObject が Hierarchy 上でハイライトされます。
+あわせて、UnityEvent の関数参照切れと、コンポーネントが参照するマテリアルのテクスチャ参照切れも検出します。
+Console のログをクリックすると、該当 GameObject (マテリアルの場合はマテリアル) がハイライトされます。
 
 | オプション | 内容 |
 |---|---|
-| None も報告する | 未設定 (None) の参照も警告として出力する |
+| None も報告する | 未設定 (None) の参照と、関数が未設定 (No Function) の UnityEvent の呼び出しも警告として出力する |
 | MonoBehaviour のみ | OFF にすると Renderer や Camera などの組み込みコンポーネントも検査する |
 | 非アクティブな GameObject も含める | 非アクティブな GameObject も検査する |
+| マテリアルのテクスチャも検査する | Renderer などが参照するマテリアルのテクスチャ参照切れを検査する (「MonoBehaviour のみ」に関係なく対象) |
 
 ウィンドウからもビルド前チェックの有効 / 無効を切り替えられます。
 
 ## ビルド前チェック
 
-ビルド開始時に、Build Settings で有効になっているシーンと、それらが依存する Prefab のファイル (YAML) を直接読みます。
-存在しないアセットの GUID を参照していると Missing としてエラーを出し、ビルドを中止します。
+ビルド開始時に、次の起点とそれらが依存するシーン・Prefab・マテリアルのファイル (YAML) を直接読みます。
+
+| 起点 | 内容 |
+|---|---|
+| Build Settings | 有効になっているシーン |
+| Resources | `Assets` 配下の `Resources` フォルダ内のアセット (`Editor` フォルダ配下を除く) |
+| Addressables | Include In Build が有効なグループのエントリ (フォルダエントリは中のアセットに展開)。`com.unity.addressables` が入っている場合のみ |
+
+Resources と Addressables は、ウィンドウのチェックボックスで対象から外せます (既定: 対象にする)。
+ログの「使用元」には、どの起点から辿ったファイルか (シーン名 / `Resources` / `Addressables: グループ名`) が出ます。
+
+存在しないアセットの GUID を参照していたり、UnityEvent の呼び出し先の関数が存在しなかったりすると、エラーを出してビルドを中止します。
 エラーログには「ファイル / GameObject の階層パス / 上から何番目のどのコンポーネントか / フィールド / 対処法」が出ます。
 
 ### エラーになるもの (ビルド中止)
@@ -46,6 +58,12 @@ Console のログをクリックすると、該当 GameObject が Hierarchy 上�
 | `[Missing]` | コンポーネントのフィールド、または Prefab インスタンスのオーバーライド値が、存在しないアセットを参照している |
 | `[Missing Script]` | コンポーネントのスクリプトが存在しない。手掛かりとして、保存されているフィールド名も出力する |
 | `[Missing Prefab]` | Prefab インスタンスの元 Prefab が存在しない |
+| `[Missing Function]` | UnityEvent の呼び出し先の関数が存在しない (Inspector で `<Missing 型名.関数名>` と表示されるもの)。関数名の変更・削除や引数の型の変更で起きる |
+| `[Missing Texture]` | マテリアルのテクスチャが存在しないアセットを参照している |
+
+`[Missing Function]` は、呼び出しのモード (引数なし / int / float / string / bool / Object / Dynamic) から求めた引数の型で関数を探して判定します。Unity が実行時に関数を探すときと同じ方法です。
+Prefab インスタンスで呼び出しを上書きしている場合は、元 Prefab の値と合わせた最終的な呼び出しを検査します。
+呼び出し先の型やイベントの型を特定できない場合は、誤検出を避けるため報告しません。
 
 ### 警告のみのもの (ビルドは継続)
 
@@ -68,9 +86,13 @@ Remove Unused Overrides は、Hierarchy で Prefab インスタンスのルー�
 - 元 Prefab に Missing Script のコンポーネントが含まれている
 - `[SerializeReference]` のフィールド (`managedReferences`) へのオーバーライド
 
+マテリアルのうち、現在のシェーダーが使わないプロパティ (シェーダーを切り替える前の値が残ったもの) のテクスチャ参照切れは `[Unused Material Property]` の警告にします。
+Inspector に表示されず描画にも使われないためです。消したい場合は `.mat` ファイルの `m_SavedProperties > m_TexEnvs` から該当要素を削除してください。
+
 ### 補足
 
-- 対象は Build Settings で有効なシーンと、その依存 Prefab のみです。Resources や Addressables から読み込むだけのアセットは検査しません。
+- ファイルを読んで検査するのはシーン・Prefab・マテリアルです。ScriptableObject (`.asset`) 自体の中身や、モデルに埋め込まれたマテリアルは検査しません (それらが参照する Prefab・マテリアルは検査します)。
+- パッケージ内の Resources フォルダと、AssetBundle を直接ビルドする場合のアセットは対象外です。
 - アセットを削除した直後でも、Editor を再起動せずに検出できます (Unity は削除済みアセットの GUID を再起動まで覚えているため、実在を確認しています)。
 
 ## Timeline Binding 補完

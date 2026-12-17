@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using UnityEditor;
@@ -14,9 +13,11 @@ using Object = UnityEngine.Object;
 namespace Hidano.MissingReferenceFinder.Editor
 {
     /// <summary>
-    /// ビルド開始前に Build Settings に登録された各シーンファイル (.unity) と、
-    /// それらが依存する Prefab ファイル (.prefab) を直接読み、
-    /// 参照先アセットの GUID が AssetDatabase に存在しないもの (= Missing) を検出してビルドを中止する。
+    /// ビルド開始前に Build Settings に登録された各シーンファイル (.unity)・Resources フォルダ内のアセット・
+    /// Addressables のグループのアセット (<see cref="BuildCheckTargets"/>) と、
+    /// それらが依存するシーン・Prefab ファイル (.prefab)・マテリアルファイル (.mat) を直接読み、
+    /// 参照先アセットの GUID が AssetDatabase に存在しないもの (= Missing) と、
+    /// UnityEvent の呼び出し先の関数が存在しないもの (= Missing Function) を検出してビルドを中止する。
     ///
     /// ビルド中に読み込まれるシーンでは Missing 参照が解決済みになっており instanceID ベースの判定が効かないため、
     /// メモリ上の走査 (<see cref="MissingReferenceScanner"/>) ではなくファイル上の GUID を検査する。
@@ -85,6 +86,38 @@ namespace Hidano.MissingReferenceFinder.Editor
         private static readonly Regex ModificationValueRegex =
             new Regex(@"^\s*value:\s*(.*)$", RegexOptions.Compiled);
 
+        // 例: "      objectReference: {fileID: 123, guid: ..., type: 3}"
+        private static readonly Regex ModificationObjectReferenceRegex =
+            new Regex(@"^\s*objectReference:\s*\{fileID:\s*(-?\d+)(?:,\s*guid:\s*([0-9a-fA-F]{32}))?", RegexOptions.Compiled);
+
+        // 行の値部分。例: "      - m_Target: {fileID: 123}" → "{fileID: 123}"
+        private static readonly Regex LineValueRegex =
+            new Regex(@"^\s*(?:-\s+)?[A-Za-z_][A-Za-z0-9_]*:\s?(.*)$", RegexOptions.Compiled);
+
+        // 例: "{fileID: 123, guid: ..., type: 3}"
+        private static readonly Regex ObjectReferenceValueRegex =
+            new Regex(@"\{fileID:\s*(-?\d+)(?:,\s*guid:\s*([0-9a-fA-F]{32}))?", RegexOptions.Compiled);
+
+        // UnityEvent の呼び出しのフィールド (YamlPathTracker のパス表記)。例: "m_OnClick.m_PersistentCalls.m_Calls[0].m_MethodName"
+        private static readonly Regex PersistentCallPathRegex =
+            new Regex(@"^(.+)\.m_PersistentCalls\.m_Calls\[(\d+)\]\.(" + PersistentCallFieldPattern + ")$", RegexOptions.Compiled);
+
+        // PrefabInstance のオーバーライドの propertyPath。例: "m_OnClick.m_PersistentCalls.m_Calls.Array.data[0].m_MethodName"
+        private static readonly Regex PersistentCallOverridePathRegex =
+            new Regex(@"^(.+)\.m_PersistentCalls\.m_Calls\.Array\.data\[(\d+)\]\.(" + PersistentCallFieldPattern + ")$", RegexOptions.Compiled);
+
+        private const string PersistentCallFieldPattern =
+            @"m_Target|m_TargetAssemblyTypeName|m_MethodName|m_Mode|m_Arguments\.m_ObjectArgumentAssemblyTypeName";
+
+        // マテリアルのテクスチャ (YamlPathTracker のパス表記)。
+        // 新形式: "m_SavedProperties.m_TexEnvs[0]._BaseMap.m_Texture" / 旧形式: "m_SavedProperties.m_TexEnvs[0].second.m_Texture"
+        private static readonly Regex MaterialTexturePathRegex =
+            new Regex(@"^m_SavedProperties\.m_TexEnvs\[\d+\]\.([^.]+)\.m_Texture$", RegexOptions.Compiled);
+
+        // 旧形式のプロパティ名。例: "m_SavedProperties.m_TexEnvs[0].first.name"
+        private static readonly Regex MaterialTextureLegacyNamePathRegex =
+            new Regex(@"^m_SavedProperties\.m_TexEnvs\[\d+\]\.first\.name$", RegexOptions.Compiled);
+
         // PrefabInstance の m_RemovedComponents / m_RemovedGameObjects 各要素。例: "    - {fileID: 123, guid: ..., type: 3}"
         private static readonly Regex RemovedObjectItemRegex =
             new Regex(@"^\s*-\s*\{fileID:\s*(-?\d+)", RegexOptions.Compiled);
@@ -99,13 +132,6 @@ namespace Hidano.MissingReferenceFinder.Editor
         // ドキュメント直下 (インデント 2) のキー。MonoBehaviour のフィールド名列挙に使う
         private static readonly Regex TopLevelKeyRegex =
             new Regex(@"^  ([A-Za-z_][A-Za-z0-9_]*):", RegexOptions.Compiled);
-
-        private static readonly Regex ArrayIndexRegex =
-            new Regex(@"\[\d*\]", RegexOptions.Compiled);
-
-        // Unity の SerializedProperty パス表記 "_list.Array.data[3]" → "_list[3]"
-        private static readonly Regex ArrayDataRegex =
-            new Regex(@"\.Array\.data\[", RegexOptions.Compiled);
 
         /// <summary>
         /// Unity YAML の行をインデントに基づいて追跡し、現在行の完全パス ("_entries[1]._material") と末尾キーを返す。
@@ -247,6 +273,7 @@ namespace Hidano.MissingReferenceFinder.Editor
 
         private const int GameObjectClassId = 1;
         private const int TransformClassId = 4;
+        private const int MaterialClassId = 21;
         private const int MonoBehaviourClassId = 114;
         private const int RectTransformClassId = 224;
         private const int PrefabInstanceClassId = 1001;
@@ -297,7 +324,7 @@ namespace Hidano.MissingReferenceFinder.Editor
             if (missingCount > 0)
             {
                 throw new BuildFailedException(
-                    $"{LogPrefix} ビルド対象シーン (および依存 Prefab) に Missing 参照が {missingCount} 件あるためビルドを中止しました。\n" +
+                    $"{LogPrefix} ビルド対象 (シーン・Resources・Addressables とその依存 Prefab / マテリアル) に Missing 参照が {missingCount} 件あるためビルドを中止しました。\n" +
                     $"内訳: {breakdown}\n" +
                     "Console で \"[Missing\" を検索し、各エラーログを選択すると「GameObject / コンポーネント / フィールド / 対処」の詳細が表示されます。" +
                     "ログをクリックすると該当オブジェクトが選択されます (シーンを開いている場合)。\n" +
@@ -305,16 +332,45 @@ namespace Hidano.MissingReferenceFinder.Editor
             }
         }
 
-        /// <summary>Build Settings の有効なシーンと依存 Prefab を全て検査し、Missing の総数を返す。</summary>
+        /// <summary>
+        /// Build Settings の有効なシーン・Resources フォルダ内のアセット・Addressables のグループのアセットと、
+        /// それらが依存するシーン / Prefab / マテリアルを全て検査し、Missing の総数を返す。
+        /// </summary>
         private static int CheckBuildScenes(out string breakdown)
         {
             var total = 0;
-            var unusedOverrideTotal = 0;
+            var warnings = new WarningCounts();
             var scenePaths = new List<string>();
-            var prefabPaths = new List<string>();
-            var prefabUsedBy = new Dictionary<string, List<string>>();
+            var sceneUsedBy = new Dictionary<string, List<string>>();
+            var dependencyPaths = new List<string>();
+            var dependencyUsedBy = new Dictionary<string, List<string>>();
             var fileCounts = new List<(string Path, int Count)>();
+            var targetSummary = new List<string>();
 
+            // ファイル検査の対象を使用元ラベル付きで登録する (Build Settings のシーンはラベルなし)
+            void AddTarget(string path, string usedByLabel)
+            {
+                var isScene = path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase);
+                if ((!isScene && !IsCheckedDependency(path)) || !File.Exists(path))
+                {
+                    return;
+                }
+
+                var (paths, usedByMap) = isScene ? (scenePaths, sceneUsedBy) : (dependencyPaths, dependencyUsedBy);
+                if (!usedByMap.TryGetValue(path, out var usedBy))
+                {
+                    usedBy = new List<string>();
+                    usedByMap.Add(path, usedBy);
+                    paths.Add(path);
+                }
+
+                if (usedByLabel != null && !usedBy.Contains(usedByLabel))
+                {
+                    usedBy.Add(usedByLabel);
+                }
+            }
+
+            var buildSceneCount = 0;
             foreach (var buildScene in EditorBuildSettings.scenes)
             {
                 if (!buildScene.enabled)
@@ -328,23 +384,48 @@ namespace Hidano.MissingReferenceFinder.Editor
                     continue;
                 }
 
-                scenePaths.Add(buildScene.path);
+                buildSceneCount++;
+                AddTarget(buildScene.path, null);
 
+                var sceneName = Path.GetFileNameWithoutExtension(buildScene.path);
                 foreach (var dependency in AssetDatabase.GetDependencies(buildScene.path, true))
                 {
-                    if (!dependency.EndsWith(".prefab") || !File.Exists(dependency))
+                    if (dependency != buildScene.path)
                     {
-                        continue;
+                        AddTarget(dependency, sceneName);
                     }
+                }
+            }
 
-                    if (!prefabUsedBy.TryGetValue(dependency, out var usedBy))
-                    {
-                        usedBy = new List<string>();
-                        prefabUsedBy.Add(dependency, usedBy);
-                        prefabPaths.Add(dependency);
-                    }
+            targetSummary.Add($"Build Settings {buildSceneCount} シーン");
 
-                    usedBy.Add(Path.GetFileNameWithoutExtension(buildScene.path));
+            var sources = new List<BuildCheckTargets.Source>();
+            if (BuildCheckTargets.IncludeResources)
+            {
+                var resources = BuildCheckTargets.CollectResources();
+                sources.Add(resources);
+                targetSummary.Add($"Resources {resources.Roots.Count} アセット");
+            }
+
+            if (BuildCheckTargets.IncludeAddressables && BuildCheckTargets.AddressablesAvailable)
+            {
+                var addressables = BuildCheckTargets.CollectAddressables();
+                sources.AddRange(addressables);
+                var entryCount = 0;
+                foreach (var source in addressables)
+                {
+                    entryCount += source.Roots.Count;
+                }
+
+                targetSummary.Add($"Addressables {addressables.Count} グループ {entryCount} アセット");
+            }
+
+            foreach (var source in sources)
+            {
+                // GetDependencies は起点自身も返す
+                foreach (var dependency in AssetDatabase.GetDependencies(source.Roots.ToArray(), true))
+                {
+                    AddTarget(dependency, source.Label);
                 }
             }
 
@@ -352,12 +433,12 @@ namespace Hidano.MissingReferenceFinder.Editor
             try
             {
                 var index = 0;
-                var totalFiles = scenePaths.Count + prefabPaths.Count;
+                var totalFiles = scenePaths.Count + dependencyPaths.Count;
 
                 foreach (var scenePath in scenePaths)
                 {
                     EditorUtility.DisplayProgressBar("Missing Reference Build Check", scenePath, (float)index++ / totalFiles);
-                    var count = CheckYamlFile(scenePath, true, null, ref unusedOverrideTotal);
+                    var count = CheckYamlFile(scenePath, true, sceneUsedBy[scenePath], ref warnings);
                     if (count > 0)
                     {
                         fileCounts.Add((scenePath, count));
@@ -366,13 +447,13 @@ namespace Hidano.MissingReferenceFinder.Editor
                     total += count;
                 }
 
-                foreach (var prefabPath in prefabPaths)
+                foreach (var dependencyPath in dependencyPaths)
                 {
-                    EditorUtility.DisplayProgressBar("Missing Reference Build Check", prefabPath, (float)index++ / totalFiles);
-                    var count = CheckYamlFile(prefabPath, false, prefabUsedBy[prefabPath], ref unusedOverrideTotal);
+                    EditorUtility.DisplayProgressBar("Missing Reference Build Check", dependencyPath, (float)index++ / totalFiles);
+                    var count = CheckYamlFile(dependencyPath, false, dependencyUsedBy[dependencyPath], ref warnings);
                     if (count > 0)
                     {
-                        fileCounts.Add((prefabPath, count));
+                        fileCounts.Add((dependencyPath, count));
                     }
 
                     total += count;
@@ -397,10 +478,18 @@ namespace Hidano.MissingReferenceFinder.Editor
 
             breakdown = breakdownBuilder.Length > 0 ? breakdownBuilder.ToString() : "なし";
 
-            var summary = $"{LogPrefix} 検査完了: {scenePaths.Count} シーン / {prefabPaths.Count} Prefab / Missing {total} 件";
-            if (unusedOverrideTotal > 0)
+            var prefabCount = dependencyPaths.FindAll(path => path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)).Count;
+            var materialCount = dependencyPaths.Count - prefabCount;
+            var summary = $"{LogPrefix} 検査完了: {scenePaths.Count} シーン / {prefabCount} Prefab / {materialCount} マテリアル / Missing {total} 件" +
+                          $" (起点: {string.Join(" / ", targetSummary)})";
+            if (warnings.UnusedOverride > 0)
             {
-                summary += $" / 未使用オーバーライド {unusedOverrideTotal} 件 (警告のみ・ビルドは継続)";
+                summary += $" / 未使用オーバーライド {warnings.UnusedOverride} 件 (警告のみ・ビルドは継続)";
+            }
+
+            if (warnings.UnusedMaterialProperty > 0)
+            {
+                summary += $" / 未使用マテリアルプロパティ {warnings.UnusedMaterialProperty} 件 (警告のみ・ビルドは継続)";
             }
 
             if (total > 0)
@@ -410,6 +499,20 @@ namespace Hidano.MissingReferenceFinder.Editor
 
             Debug.Log(summary);
             return total;
+        }
+
+        /// <summary>シーンの依存アセットのうち、ファイルを直接読んで検査するもの。</summary>
+        private static bool IsCheckedDependency(string path)
+        {
+            return path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) ||
+                   path.EndsWith(".mat", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>ビルドを止めない警告の件数。</summary>
+        private struct WarningCounts
+        {
+            public int UnusedOverride;
+            public int UnusedMaterialProperty;
         }
 
         // ------------------------------------------------------------------
@@ -444,6 +547,72 @@ namespace Hidano.MissingReferenceFinder.Editor
 
             /// <summary>PrefabInstance のオーバーライドが指す元 Prefab 内のコンポーネント fileID。それ以外は 0。</summary>
             public long TargetFileId;
+
+            /// <summary>マテリアルのテクスチャ参照の場合のシェーダープロパティ名 (例: "_BaseMap")。それ以外は null。</summary>
+            public string TexturePropertyName;
+        }
+
+        /// <summary>
+        /// UnityEvent の呼び出し 1 件分のファイル上の値。
+        /// PrefabInstance のオーバーライドとして読んだ場合は、上書きされたフィールドだけ Has* が true になる。
+        /// </summary>
+        private sealed class PersistentCallInfo
+        {
+            /// <summary>UnityEvent フィールドのパス。通常は "_entries[1].onClick"、オーバーライドでは Unity 表記 "_entries.Array.data[1].onClick"。</summary>
+            public string EventPath;
+
+            public int Index;
+
+            /// <summary>オーバーライドの対象コンポーネント (元 Prefab 内 fileID)。それ以外は 0。</summary>
+            public long OverrideTargetFileId;
+
+            public bool HasTarget;
+            public long TargetFileId;
+            public string TargetGuid;
+
+            public bool HasTargetTypeName;
+            public string TargetTypeName;
+
+            public bool HasMethodName;
+            public string MethodName;
+
+            public bool HasMode;
+            public int Mode = -1;
+
+            public bool HasObjectArgumentTypeName;
+            public string ObjectArgumentTypeName;
+
+            public void Set(string field, string rawValue, long objectFileId, string objectGuid)
+            {
+                switch (field)
+                {
+                    case "m_Target":
+                        HasTarget = true;
+                        TargetFileId = objectFileId;
+                        TargetGuid = objectGuid;
+                        break;
+                    case "m_TargetAssemblyTypeName":
+                        HasTargetTypeName = true;
+                        TargetTypeName = UnquoteYamlScalar(rawValue);
+                        break;
+                    case "m_MethodName":
+                        HasMethodName = true;
+                        MethodName = UnquoteYamlScalar(rawValue);
+                        break;
+                    case "m_Mode":
+                        HasMode = int.TryParse(UnquoteYamlScalar(rawValue), out Mode);
+                        if (!HasMode)
+                        {
+                            Mode = -1;
+                        }
+
+                        break;
+                    case "m_Arguments.m_ObjectArgumentAssemblyTypeName":
+                        HasObjectArgumentTypeName = true;
+                        ObjectArgumentTypeName = UnquoteYamlScalar(rawValue);
+                        break;
+                }
+            }
         }
 
         private sealed class DocumentInfo
@@ -485,14 +654,33 @@ namespace Hidano.MissingReferenceFinder.Editor
 
             public readonly List<MissingEntry> Missing = new List<MissingEntry>();
 
+            /// <summary>このコンポーネントが持つ UnityEvent の呼び出し。PrefabInstance ではオーバーライドされた呼び出し。</summary>
+            public readonly List<PersistentCallInfo> PersistentCalls = new List<PersistentCallInfo>();
+
+            /// <summary>イベントパス・要素番号 (・オーバーライド対象) が一致する呼び出しを返す。無ければ追加する。</summary>
+            public PersistentCallInfo GetOrAddPersistentCall(string eventPath, int index, long overrideTargetFileId)
+            {
+                foreach (var call in PersistentCalls)
+                {
+                    if (call.Index == index && call.OverrideTargetFileId == overrideTargetFileId && call.EventPath == eventPath)
+                    {
+                        return call;
+                    }
+                }
+
+                var added = new PersistentCallInfo { EventPath = eventPath, Index = index, OverrideTargetFileId = overrideTargetFileId };
+                PersistentCalls.Add(added);
+                return added;
+            }
+
             public bool IsTransform => ClassId == TransformClassId || ClassId == RectTransformClassId;
         }
 
         /// <summary>
         /// シーンまたは Prefab ファイルを 1 つ検査し、Missing の数を返す。
-        /// 警告扱いにした未使用オーバーライドの数は <paramref name="unusedOverrideCount"/> に加算する。
+        /// 警告扱いにしたもの (未使用オーバーライドなど) の数は <paramref name="warnings"/> に加算する。
         /// </summary>
-        private static int CheckYamlFile(string assetPath, bool isScene, List<string> usedByScenes, ref int unusedOverrideCount)
+        private static int CheckYamlFile(string assetPath, bool isScene, List<string> usedByScenes, ref WarningCounts warnings)
         {
             var context = new FileContext(assetPath, isScene, ParseYamlFile(assetPath), usedByScenes);
 
@@ -505,15 +693,35 @@ namespace Hidano.MissingReferenceFinder.Editor
                     var unusedReason = context.GetUnusedOverrideReason(doc, entry);
                     if (unusedReason != UnusedOverrideReason.None)
                     {
-                        unusedOverrideCount++;
+                        warnings.UnusedOverride++;
                         Debug.LogWarning(
                             context.BuildUnusedOverrideReport(doc, entry, unusedReason),
                             context.GetContextObject(doc, entry));
                         continue;
                     }
 
+                    // 現在のシェーダーが使わないプロパティのテクスチャは描画に使われない (Inspector にも出ない) ので、ビルドは止めずに警告のみ
+                    if (context.IsUnusedMaterialTexture(doc, entry))
+                    {
+                        warnings.UnusedMaterialProperty++;
+                        Debug.LogWarning(context.BuildUnusedMaterialPropertyReport(doc, entry), context.GetContextObject(doc, entry));
+                        continue;
+                    }
+
                     count++;
                     Debug.LogError(context.BuildReport(doc, entry), context.GetContextObject(doc, entry));
+                }
+
+                foreach (var call in doc.PersistentCalls)
+                {
+                    var report = context.CheckPersistentCall(doc, call);
+                    if (report == null)
+                    {
+                        continue;
+                    }
+
+                    count++;
+                    Debug.LogError(report, context.GetContextObject(doc, call));
                 }
             }
 
@@ -527,6 +735,8 @@ namespace Hidano.MissingReferenceFinder.Editor
             var pathTracker = new YamlPathTracker();
             long modificationTarget = 0;
             string modificationPropertyPath = null;
+            Match modificationCallMatch = null;
+            string legacyTexturePropertyName = null;
 
             foreach (var line in File.ReadLines(assetPath))
             {
@@ -544,6 +754,8 @@ namespace Hidano.MissingReferenceFinder.Editor
                     pathTracker.Reset();
                     modificationTarget = 0;
                     modificationPropertyPath = null;
+                    modificationCallMatch = null;
+                    legacyTexturePropertyName = null;
                     continue;
                 }
 
@@ -593,12 +805,15 @@ namespace Hidano.MissingReferenceFinder.Editor
                         {
                             modificationTarget = long.Parse(target.Groups[1].Value);
                             modificationPropertyPath = null;
+                            modificationCallMatch = null;
                         }
 
                         var propertyPath = ModificationPropertyPathRegex.Match(line);
                         if (propertyPath.Success)
                         {
                             modificationPropertyPath = UnquoteYamlScalar(propertyPath.Groups[1].Value);
+                            var callMatch = PersistentCallOverridePathRegex.Match(modificationPropertyPath);
+                            modificationCallMatch = callMatch.Success ? callMatch : null;
                         }
 
                         if (modificationPropertyPath == "m_Name")
@@ -607,6 +822,28 @@ namespace Hidano.MissingReferenceFinder.Editor
                             if (value.Success)
                             {
                                 current.NameOverrides[modificationTarget] = UnquoteYamlScalar(value.Groups[1].Value);
+                            }
+                        }
+
+                        // UnityEvent の呼び出しへのオーバーライド (m_Target は objectReference、それ以外は value に入る)
+                        if (modificationCallMatch != null)
+                        {
+                            var field = modificationCallMatch.Groups[3].Value;
+                            var call = current.GetOrAddPersistentCall(
+                                modificationCallMatch.Groups[1].Value,
+                                int.Parse(modificationCallMatch.Groups[2].Value),
+                                modificationTarget);
+
+                            var objectReference = ModificationObjectReferenceRegex.Match(line);
+                            if (field == "m_Target" && objectReference.Success)
+                            {
+                                call.Set(field, null, long.Parse(objectReference.Groups[1].Value), NormalizeGuid(objectReference.Groups[2]));
+                            }
+
+                            var value = ModificationValueRegex.Match(line);
+                            if (field != "m_Target" && value.Success)
+                            {
+                                call.Set(field, value.Groups[1].Value, 0, null);
                             }
                         }
 
@@ -657,6 +894,30 @@ namespace Hidano.MissingReferenceFinder.Editor
                 // キー追跡 (インデントから "_entries[1]._material" のような完全パスを組み立てる)
                 pathTracker.Feed(line);
                 var key = pathTracker.LeafKey;
+
+                // UnityEvent の呼び出し (関数の存在確認はファイル全体を読んだ後に FileContext で行う)
+                if (current.ClassId != PrefabInstanceClassId)
+                {
+                    var callMatch = PersistentCallPathRegex.Match(pathTracker.Path);
+                    var lineValue = LineValueRegex.Match(line);
+                    if (callMatch.Success && lineValue.Success)
+                    {
+                        var call = current.GetOrAddPersistentCall(callMatch.Groups[1].Value, int.Parse(callMatch.Groups[2].Value), 0);
+                        var objectReference = ObjectReferenceValueRegex.Match(lineValue.Groups[1].Value);
+                        call.Set(
+                            callMatch.Groups[3].Value,
+                            lineValue.Groups[1].Value,
+                            objectReference.Success ? long.Parse(objectReference.Groups[1].Value) : 0,
+                            objectReference.Success ? NormalizeGuid(objectReference.Groups[2]) : null);
+                    }
+                }
+
+                // 旧形式のマテリアルはテクスチャのプロパティ名が別の行 ("first: name: _MainTex") にある
+                if (current.ClassId == MaterialClassId && MaterialTextureLegacyNamePathRegex.IsMatch(pathTracker.Path))
+                {
+                    var lineValue = LineValueRegex.Match(line);
+                    legacyTexturePropertyName = lineValue.Success ? UnquoteYamlScalar(lineValue.Groups[1].Value) : null;
+                }
 
                 if (current.ClassId == PrefabInstanceClassId &&
                     (key == RemovedComponentsKey || key == RemovedGameObjectsKey))
@@ -711,6 +972,16 @@ namespace Hidano.MissingReferenceFinder.Editor
                 else
                 {
                     entry.Key = pathTracker.Path;
+
+                    if (current.ClassId == MaterialClassId)
+                    {
+                        var texture = MaterialTexturePathRegex.Match(entry.Key);
+                        if (texture.Success)
+                        {
+                            var propertyName = texture.Groups[1].Value;
+                            entry.TexturePropertyName = propertyName == "second" ? legacyTexturePropertyName : propertyName;
+                        }
+                    }
                 }
 
                 // 1 行 = 1 参照なので原則そのまま全て報告する。
@@ -738,6 +1009,11 @@ namespace Hidano.MissingReferenceFinder.Editor
 
             FinalizeDocument(current);
             return documents;
+        }
+
+        private static string NormalizeGuid(Group group)
+        {
+            return group.Success ? group.Value.ToLowerInvariant() : null;
         }
 
         /// <summary>
@@ -1002,6 +1278,11 @@ namespace Hidano.MissingReferenceFinder.Editor
                         : ReportMissingOverride(doc, entry);
                 }
 
+                if (doc.ClassId == MaterialClassId)
+                {
+                    return ReportMissingMaterialReference(doc, entry);
+                }
+
                 DocumentInfo owner;
                 if (doc.ClassId == GameObjectClassId)
                 {
@@ -1050,6 +1331,381 @@ namespace Hidano.MissingReferenceFinder.Editor
                     "フィールド: " + DescribeField(entry.Key, displayName, fieldTypeName),
                     DescribeGuid(entry.Guid),
                     "対処: " + fix);
+            }
+
+            // ---- マテリアル ----
+
+            private Material ResolveMaterial(DocumentInfo doc)
+            {
+                return ResolveObject(doc) as Material ?? _mainAsset as Material;
+            }
+
+            private string DescribeMaterial(Material material, DocumentInfo doc)
+            {
+                var name = material != null ? material.name : doc.Name ?? $"Material &{doc.FileId}";
+                var shaderName = material != null && material.shader != null ? material.shader.name : "不明";
+                return $"{name} (シェーダー: {shaderName})";
+            }
+
+            private string MaterialOpenInstruction => _isScene || !_assetPath.EndsWith(".mat", StringComparison.OrdinalIgnoreCase)
+                ? $"{OpenInstruction} 該当マテリアルを選択し、"
+                : $"Project ウィンドウで {_fileLabel} を選択し、";
+
+            private string ReportMissingMaterialReference(DocumentInfo doc, MissingEntry entry)
+            {
+                var material = ResolveMaterial(doc);
+                var materialLabel = DescribeMaterial(material, doc);
+
+                if (entry.TexturePropertyName == null)
+                {
+                    // m_Shader / m_Parent (Material Variant の親) など、テクスチャ以外の参照
+                    var displayName = SerializedFieldUtility.NicifyPropertyPath(entry.Key);
+                    return Compose(
+                        $"[Missing] {_fileLabel} | Material {materialLabel} | {entry.Key}",
+                        "ファイル: " + _assetPath,
+                        DescribeUsedBy(),
+                        "マテリアル: " + materialLabel,
+                        "フィールド: " + DescribeField(entry.Key, displayName, null),
+                        DescribeGuid(entry.Guid),
+                        $"対処: {MaterialOpenInstruction}Inspector の「{displayName}」に正しいアセットを設定し直してください。");
+                }
+
+                var propertyLabel = SerializedFieldUtility.DescribeMaterialProperty(material, entry.TexturePropertyName);
+                var inspectorName = SerializedFieldUtility.GetMaterialPropertyDisplayName(material, entry.TexturePropertyName)
+                                    ?? entry.TexturePropertyName;
+                var fix = SerializedFieldUtility.IsHiddenMaterialProperty(material, entry.TexturePropertyName)
+                    ? $"対処: このプロパティは Inspector に表示されません (シェーダー側で HideInInspector)。" +
+                      "表示されている他のテクスチャ (URP の _MainTex なら _BaseMap) を設定し直すと連動して更新される場合があります。" +
+                      $"残る場合は {_fileLabel} をテキストエディタで開き、m_SavedProperties > m_TexEnvs の {entry.TexturePropertyName} の m_Texture を {{fileID: 0}} にしてください。"
+                    : $"対処: {MaterialOpenInstruction}Inspector の「{inspectorName}」に正しいテクスチャを設定し直すか、None に戻してください。";
+                return Compose(
+                    $"[Missing Texture] {_fileLabel} | Material {materialLabel} | {entry.TexturePropertyName}",
+                    "ファイル: " + _assetPath,
+                    DescribeUsedBy(),
+                    "マテリアル: " + materialLabel,
+                    "プロパティ: " + propertyLabel,
+                    $"参照先: GUID {entry.Guid} のテクスチャはプロジェクト内に存在しません (削除・移動・meta 再生成の可能性)",
+                    fix);
+            }
+
+            /// <summary>現在のシェーダーが使わないプロパティのテクスチャ参照か (描画に使われないので警告のみにする)。</summary>
+            public bool IsUnusedMaterialTexture(DocumentInfo doc, MissingEntry entry)
+            {
+                return doc.ClassId == MaterialClassId &&
+                       entry.TexturePropertyName != null &&
+                       SerializedFieldUtility.IsUnusedMaterialProperty(ResolveMaterial(doc), entry.TexturePropertyName);
+            }
+
+            public string BuildUnusedMaterialPropertyReport(DocumentInfo doc, MissingEntry entry)
+            {
+                var material = ResolveMaterial(doc);
+                var materialLabel = DescribeMaterial(material, doc);
+                return Compose(
+                    $"[Unused Material Property] {_fileLabel} | Material {materialLabel} | {entry.TexturePropertyName} (現在のシェーダーが使わないプロパティ)",
+                    "ファイル: " + _assetPath,
+                    DescribeUsedBy(),
+                    "マテリアル: " + materialLabel,
+                    $"プロパティ: {entry.TexturePropertyName} は現在のシェーダーに存在しません (シェーダーを切り替える前の値が残っているもの)",
+                    $"参照先: GUID {entry.Guid} のテクスチャはプロジェクト内に存在しません (削除・移動・meta 再生成の可能性)",
+                    "影響: このプロパティは Inspector に表示されず描画にも使われないため、ビルドは止めません。",
+                    $"対処: 消す場合は {_fileLabel} をテキストエディタで開き、m_SavedProperties > m_TexEnvs から {entry.TexturePropertyName} の要素を削除してください。");
+            }
+
+            // ---- UnityEvent ----
+
+            /// <summary>
+            /// UnityEvent の呼び出し 1 件を検証し、呼び出し先の関数が存在しなければレポートを返す。問題が無い / 判定できない場合は null。
+            /// 呼び出し先の型はファイル内のドキュメント (MonoBehaviour はスクリプト、Prefab インスタンス内は元 Prefab) から解決し、
+            /// 解決できない組み込みコンポーネントは m_TargetAssemblyTypeName を使う。
+            /// </summary>
+            public string CheckPersistentCall(DocumentInfo doc, PersistentCallInfo call)
+            {
+                return doc.ClassId == PrefabInstanceClassId
+                    ? CheckPersistentCallOverride(doc, call)
+                    : CheckOwnPersistentCall(doc, call);
+            }
+
+            private string CheckOwnPersistentCall(DocumentInfo doc, PersistentCallInfo call)
+            {
+                if (!call.HasTarget || call.TargetFileId == 0)
+                {
+                    return null;
+                }
+
+                var data = new SerializedFieldUtility.PersistentCallData
+                {
+                    TargetType = ResolveReferenceType(call.TargetFileId, call.TargetGuid, call.TargetTypeName),
+                    MethodName = call.MethodName,
+                    Mode = call.HasMode ? call.Mode : -1,
+                    ObjectArgumentTypeName = call.ObjectArgumentTypeName,
+                    EventType = SerializedFieldUtility.GetFieldType(ResolveLocalType(doc.FileId, null), call.EventPath),
+                };
+
+                if (!SerializedFieldUtility.IsMissingFunction(data))
+                {
+                    return null;
+                }
+
+                DocumentInfo owner;
+                if (doc.ClassId == GameObjectClassId)
+                {
+                    owner = doc;
+                }
+                else if (!_documentsById.TryGetValue(doc.GameObjectFileId, out owner))
+                {
+                    owner = null;
+                }
+
+                var ownerPath = owner != null ? GetGameObjectPath(owner, 0) : $"(所属 GameObject 不明) &{doc.FileId}";
+                var ordinal = GetComponentOrdinal(doc, owner);
+                var typeName = GetComponentTypeName(doc);
+                var componentLabel = ordinal == null ? typeName : $"{typeName} ({ordinal})";
+
+                return ComposeMissingFunctionReport(
+                    ownerPath,
+                    "GameObject: " + ownerPath,
+                    componentLabel,
+                    typeName,
+                    call.EventPath,
+                    call.Index,
+                    data,
+                    DescribeReference(call.TargetFileId, call.TargetGuid),
+                    "削除 (−) してください。",
+                    null);
+            }
+
+            private string CheckPersistentCallOverride(DocumentInfo instance, PersistentCallInfo call)
+            {
+                // インスタンス側で削除したコンポーネント / GameObject へのオーバーライドは適用されないので検査しない
+                if (instance.RemovedComponentFileIds.Contains(call.OverrideTargetFileId))
+                {
+                    return null;
+                }
+
+                var targetComponent = PrefabAssetCache.GetObject(instance.SourcePrefabGuid, call.OverrideTargetFileId) as Component;
+                if (targetComponent == null || IsUnderRemovedGameObject(instance, targetComponent))
+                {
+                    return null;
+                }
+
+                // オーバーライドされていないフィールドは元 Prefab の値を使う
+                Type baseTargetType = null;
+                string baseMethodName = null;
+                var baseMode = -1;
+                string baseObjectArgumentTypeName = null;
+                try
+                {
+                    using var serializedObject = new SerializedObject(targetComponent);
+                    var baseCall = serializedObject.FindProperty(
+                        $"{call.EventPath}.m_PersistentCalls.m_Calls.Array.data[{call.Index}]");
+                    if (baseCall != null)
+                    {
+                        var baseTarget = baseCall.FindPropertyRelative("m_Target")?.objectReferenceValue;
+                        baseTargetType = baseTarget != null ? baseTarget.GetType() : null;
+                        baseMethodName = baseCall.FindPropertyRelative("m_MethodName")?.stringValue;
+                        baseMode = baseCall.FindPropertyRelative("m_Mode")?.intValue ?? -1;
+                        baseObjectArgumentTypeName =
+                            baseCall.FindPropertyRelative("m_Arguments.m_ObjectArgumentAssemblyTypeName")?.stringValue;
+                    }
+                }
+                catch (Exception)
+                {
+                    return null;
+                }
+
+                Type targetType;
+                if (call.HasTarget)
+                {
+                    targetType = call.TargetFileId == 0 ? null : ResolveReferenceType(call.TargetFileId, call.TargetGuid, call.TargetTypeName);
+                }
+                else
+                {
+                    targetType = baseTargetType;
+                }
+
+                var data = new SerializedFieldUtility.PersistentCallData
+                {
+                    TargetType = targetType,
+                    MethodName = call.HasMethodName ? call.MethodName : baseMethodName,
+                    Mode = call.HasMode ? call.Mode : baseMode,
+                    ObjectArgumentTypeName = call.HasObjectArgumentTypeName ? call.ObjectArgumentTypeName : baseObjectArgumentTypeName,
+                    EventType = SerializedFieldUtility.GetFieldType(targetComponent.GetType(), call.EventPath),
+                };
+
+                if (!SerializedFieldUtility.IsMissingFunction(data))
+                {
+                    return null;
+                }
+
+                AssetDatabase.TryGetGUIDAndLocalFileIdentifier(targetComponent.gameObject, out _, out long gameObjectLocalId);
+                var ownerPath = GetPrefabInstanceObjectPath(instance, gameObjectLocalId, 0);
+                var typeName = targetComponent.GetType().Name;
+                var ordinal = GetComponentOrdinal(targetComponent);
+                var componentLabel = ordinal == null ? typeName : $"{typeName} ({ordinal})";
+                var sourcePrefabPath = PrefabAssetCache.GetPath(instance.SourcePrefabGuid) ?? instance.SourcePrefabGuid;
+                var targetDescription = call.HasTarget ? DescribeReference(call.TargetFileId, call.TargetGuid) : "(元 Prefab の値)";
+
+                return ComposeMissingFunctionReport(
+                    ownerPath,
+                    $"GameObject: {ownerPath} (Prefab {sourcePrefabPath} のインスタンス)",
+                    componentLabel,
+                    typeName,
+                    SerializedFieldUtility.ToDisplayPath(call.EventPath),
+                    call.Index,
+                    data,
+                    targetDescription,
+                    "削除 (−) するか、右クリック → Revert でオーバーライドを解除して Prefab の値に戻してください。",
+                    " (Prefab インスタンスのオーバーライド値)");
+            }
+
+            private string ComposeMissingFunctionReport(
+                string ownerPath,
+                string gameObjectLine,
+                string componentLabel,
+                string typeName,
+                string eventPath,
+                int index,
+                in SerializedFieldUtility.PersistentCallData data,
+                string targetDescription,
+                string fixSuffix,
+                string headerSuffix)
+            {
+                var eventDisplayName = SerializedFieldUtility.NicifyPropertyPath(eventPath);
+                var function = SerializedFieldUtility.DescribeFunction(data);
+                var missingLabel = $"<Missing {data.TargetType?.Name}.{data.MethodName}>";
+
+                return Compose(
+                    $"[Missing Function] {_fileLabel} | {ownerPath} | {componentLabel} | {eventPath}[{index}] → {data.TargetType?.Name}.{data.MethodName}{headerSuffix}",
+                    "ファイル: " + _assetPath,
+                    DescribeUsedBy(),
+                    gameObjectLine,
+                    "コンポーネント: " + componentLabel,
+                    $"イベント: {DescribeField(eventPath, eventDisplayName, null)} の {index + 1} 番目の呼び出し",
+                    $"関数: {function} は呼び出し先の型 {data.TargetType?.FullName} に存在しません (関数名の変更・削除、引数の型の変更、public でなくなった等の可能性)",
+                    targetDescription == null ? null : "呼び出し先: " + targetDescription,
+                    $"対処: {OpenInstruction} 上記 GameObject を選択し、Inspector の {typeName} にある「{eventDisplayName}」で" +
+                    $"「{missingLabel}」と表示されている呼び出しの関数を選び直すか、呼び出しを{fixSuffix}");
+            }
+
+            /// <summary>
+            /// "{fileID: X, guid: G}" 形式の参照先の型を返す。参照先が None / Missing (別途報告済み) / 解決不能の場合は null。
+            /// </summary>
+            private Type ResolveReferenceType(long fileId, string guid, string fallbackTypeName)
+            {
+                if (fileId == 0)
+                {
+                    return null;
+                }
+
+                if (string.IsNullOrEmpty(guid) || guid == _fileGuid)
+                {
+                    return ResolveLocalType(fileId, fallbackTypeName);
+                }
+
+                if (BuiltinGuids.Contains(guid))
+                {
+                    return ParseType(fallbackTypeName);
+                }
+
+                if (!AssetExists(guid))
+                {
+                    return null;
+                }
+
+                var obj = PrefabAssetCache.GetObject(guid, fileId);
+                return obj != null ? obj.GetType() : ParseType(fallbackTypeName);
+            }
+
+            /// <summary>このファイル内の fileID のオブジェクトの型を返す。Missing Script など解決できない場合は null。</summary>
+            private Type ResolveLocalType(long fileId, string fallbackTypeName)
+            {
+                if (!_documentsById.TryGetValue(fileId, out var doc))
+                {
+                    return null;
+                }
+
+                if (doc.IsStripped)
+                {
+                    if (!_documentsById.TryGetValue(doc.PrefabInstanceFileId, out var instance))
+                    {
+                        return null;
+                    }
+
+                    var sourceObject = PrefabAssetCache.GetObject(instance.SourcePrefabGuid, doc.CorrespondingSourceFileId);
+                    return sourceObject != null ? sourceObject.GetType() : null;
+                }
+
+                switch (doc.ClassId)
+                {
+                    case GameObjectClassId:
+                        return typeof(GameObject);
+                    case MonoBehaviourClassId:
+                        // スクリプトが Missing の場合は Missing Script として報告済みなので null
+                        return GetScriptClass(doc.ScriptGuid);
+                }
+
+                var resolved = ResolveObject(doc);
+                return resolved != null ? resolved.GetType() : ParseType(fallbackTypeName);
+            }
+
+            private static Type ParseType(string assemblyQualifiedName)
+            {
+                return string.IsNullOrEmpty(assemblyQualifiedName) ? null : Type.GetType(assemblyQualifiedName, false);
+            }
+
+            /// <summary>UnityEvent の呼び出し先の表示用文字列 ("Root/Child &lt;Foo&gt;" やアセットパス)。</summary>
+            private string DescribeReference(long fileId, string guid)
+            {
+                if (fileId == 0)
+                {
+                    return null;
+                }
+
+                if (!string.IsNullOrEmpty(guid) && guid != _fileGuid)
+                {
+                    var path = AssetDatabase.GUIDToAssetPath(guid);
+                    var obj = PrefabAssetCache.GetObject(guid, fileId);
+                    return obj != null ? $"{path} <{obj.GetType().Name}>" : path;
+                }
+
+                if (!_documentsById.TryGetValue(fileId, out var doc))
+                {
+                    return $"&{fileId}";
+                }
+
+                var typeName = ResolveLocalType(fileId, null)?.Name ?? GetComponentTypeName(doc);
+                if (doc.IsStripped)
+                {
+                    if (!_documentsById.TryGetValue(doc.PrefabInstanceFileId, out var instance))
+                    {
+                        return $"(Prefab インスタンス内) &{fileId} <{typeName}>";
+                    }
+
+                    var sourceObject = PrefabAssetCache.GetObject(instance.SourcePrefabGuid, doc.CorrespondingSourceFileId);
+                    var sourceGameObject = sourceObject switch
+                    {
+                        GameObject go => go,
+                        Component component => component.gameObject,
+                        _ => null,
+                    };
+
+                    long gameObjectLocalId = 0;
+                    if (sourceGameObject != null)
+                    {
+                        AssetDatabase.TryGetGUIDAndLocalFileIdentifier(sourceGameObject, out _, out gameObjectLocalId);
+                    }
+
+                    return $"{GetPrefabInstanceObjectPath(instance, gameObjectLocalId, 0)} <{typeName}>";
+                }
+
+                if (doc.ClassId == GameObjectClassId)
+                {
+                    return $"{GetGameObjectPath(doc, 0)} <GameObject>";
+                }
+
+                return _documentsById.TryGetValue(doc.GameObjectFileId, out var owner)
+                    ? $"{GetGameObjectPath(owner, 0)} <{typeName}>"
+                    : $"&{fileId} <{typeName}>";
             }
 
             private string ReportMissingScript(DocumentInfo doc, string ownerPath, string ordinal, MissingEntry entry)
@@ -1327,7 +1983,7 @@ namespace Hidano.MissingReferenceFinder.Editor
                     return null;
                 }
 
-                return "使用シーン: " + string.Join(", ", _usedByScenes);
+                return "使用元: " + string.Join(", ", _usedByScenes);
             }
 
             private static string DescribeGuid(string guid)
@@ -1413,6 +2069,12 @@ namespace Hidano.MissingReferenceFinder.Editor
 
             private static string GetFieldTypeName(string scriptGuid, string key)
             {
+                return SerializedFieldUtility.GetFieldType(GetScriptClass(scriptGuid), key)?.Name;
+            }
+
+            /// <summary>スクリプト GUID からクラスを返す。スクリプトが存在しない / クラスを特定できない場合は null。</summary>
+            private static Type GetScriptClass(string scriptGuid)
+            {
                 if (string.IsNullOrEmpty(scriptGuid))
                 {
                     return null;
@@ -1425,57 +2087,7 @@ namespace Hidano.MissingReferenceFinder.Editor
                 }
 
                 var script = AssetDatabase.LoadAssetAtPath<MonoScript>(scriptPath);
-                var scriptClass = script != null ? script.GetClass() : null;
-                if (scriptClass == null)
-                {
-                    return null;
-                }
-
-                // "_entries[1]._material" のようなパスをフィールド定義に沿って辿る
-                Type currentType = scriptClass;
-                foreach (var segment in ArrayDataRegex.Replace(key, "[").Split('.'))
-                {
-                    var fieldName = ArrayIndexRegex.Replace(segment, string.Empty);
-                    var field = FindField(currentType, fieldName);
-                    if (field == null)
-                    {
-                        return null;
-                    }
-
-                    currentType = GetElementType(field.FieldType);
-                }
-
-                return currentType?.Name;
-            }
-
-            private static FieldInfo FindField(Type type, string fieldName)
-            {
-                const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-                for (; type != null && type != typeof(object); type = type.BaseType)
-                {
-                    var field = type.GetField(fieldName, flags);
-                    if (field != null)
-                    {
-                        return field;
-                    }
-                }
-
-                return null;
-            }
-
-            private static Type GetElementType(Type type)
-            {
-                if (type.IsArray)
-                {
-                    return type.GetElementType();
-                }
-
-                if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(List<>))
-                {
-                    return type.GetGenericArguments()[0];
-                }
-
-                return type;
+                return script != null ? script.GetClass() : null;
             }
 
             private static string GetSerializedPropertyTypeName(Component component, string propertyPath)
@@ -1504,27 +2116,9 @@ namespace Hidano.MissingReferenceFinder.Editor
                 }
             }
 
-            /// <summary>"_entries[1]._material" → "Entries [1] > Material" のように Inspector の見た目に近づける。</summary>
             private static string NicifyPropertyPath(string propertyPath)
             {
-                var builder = new StringBuilder();
-                foreach (var segment in ArrayDataRegex.Replace(propertyPath, "[").Split('.'))
-                {
-                    if (builder.Length > 0)
-                    {
-                        builder.Append(" > ");
-                    }
-
-                    var indexMatch = ArrayIndexRegex.Match(segment);
-                    var name = ArrayIndexRegex.Replace(segment, string.Empty);
-                    builder.Append(ObjectNames.NicifyVariableName(name));
-                    if (indexMatch.Success)
-                    {
-                        builder.Append(' ').Append(indexMatch.Value);
-                    }
-                }
-
-                return builder.ToString();
+                return SerializedFieldUtility.NicifyPropertyPath(propertyPath);
             }
 
             // ---- 階層パス ----
@@ -1677,6 +2271,11 @@ namespace Hidano.MissingReferenceFinder.Editor
                 }
 
                 return GlobalObjectId.GlobalObjectIdentifierToObjectSlow(id);
+            }
+
+            public Object GetContextObject(DocumentInfo doc, PersistentCallInfo call)
+            {
+                return GetContextObject(doc, new MissingEntry { TargetFileId = call.OverrideTargetFileId });
             }
 
             public Object GetContextObject(DocumentInfo doc, MissingEntry entry)
