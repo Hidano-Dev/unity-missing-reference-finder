@@ -17,6 +17,12 @@ namespace Hidano.MissingReferenceFinder.Editor
         public const string BuildCheckRun = Root + "Run Pre-Build Missing Reference Check";
         public const int BuildCheckRunPriority = 101;
 
+        public const string ProjectCheckRun = Root + "Check All Scenes And Prefabs In Project";
+        public const int ProjectCheckRunPriority = 102;
+
+        public const string MaterialRepairRun = Root + "Repair Hidden Material Texture References";
+        public const int MaterialRepairRunPriority = 103;
+
         public const string TimelineBindingToggle = Root + "Fill Timeline Binding Entries On Save";
         public const int TimelineBindingTogglePriority = 200;
 

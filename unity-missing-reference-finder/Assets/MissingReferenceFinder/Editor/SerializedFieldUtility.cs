@@ -36,6 +36,20 @@ namespace Hidano.MissingReferenceFinder.Editor
         private const string ErrorShaderName = "Hidden/InternalErrorShader";
 
         // ------------------------------------------------------------------
+        // 参照
+        // ------------------------------------------------------------------
+
+        /// <summary>参照先の instanceID が残っているのに解決できない (= Missing) か。None (未設定) は false。</summary>
+        public static bool IsMissingReference(SerializedProperty property)
+        {
+            // objectReferenceValue は参照先のアセットを読み込むので、instanceID を先に見る
+            return property != null &&
+                   property.propertyType == SerializedPropertyType.ObjectReference &&
+                   property.objectReferenceInstanceIDValue != 0 &&
+                   property.objectReferenceValue == null;
+        }
+
+        // ------------------------------------------------------------------
         // フィールドの型
         // ------------------------------------------------------------------
 

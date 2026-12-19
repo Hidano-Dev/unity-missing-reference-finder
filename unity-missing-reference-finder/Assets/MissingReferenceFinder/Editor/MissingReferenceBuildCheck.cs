@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using UnityEditor;
 using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
@@ -27,11 +28,21 @@ namespace Hidano.MissingReferenceFinder.Editor
     ///
     /// 有効/無効はメニュー (Tools/Hidano/MissingReferenceFinder/Check Missing References On Build) または
     /// <see cref="MissingReferenceFinderWindow"/> から切り替えられる。
+    ///
+    /// ビルドせずに同じ検査をする場合は <see cref="RunManually"/> を使う (ウィンドウのボタンとメニューもこれを呼ぶ)。
+    /// ビルド時と同じ処理・同じ設定で検査するので、エラーが 0 件ならビルド時のチェックも通る。
     /// </summary>
     public sealed class MissingReferenceBuildCheck : IPreprocessBuildWithReport
     {
         private const string EditorPrefsKey = "Hidano.MissingReferenceBuildCheck.Enabled";
         private const string LogPrefix = "[MissingReferenceBuildCheck]";
+        private const string ProgressTitle = "Missing Reference Build Check";
+
+        /// <summary>ログの「使用元」に並べる最大数。プロジェクト全体の検査では共有マテリアルの使用元が数百になるため。</summary>
+        private const int MaxUsedByLabels = 8;
+
+        /// <summary>ログの対処法で案内する、<see cref="MissingReferenceFinderWindow"/> のマテリアル修復ボタンの表示名。</summary>
+        internal const string MaterialRepairButtonLabel = "Inspector に表示されないテクスチャ参照切れを修復";
 
         /// <summary>階層パス解決時の無限ループ防止用。</summary>
         private const int MaxPathDepth = 64;
@@ -302,15 +313,66 @@ namespace Hidano.MissingReferenceFinder.Editor
             return true;
         }
 
-        /// <summary>ビルドせずに同じチェックを手動実行する。</summary>
-        [MenuItem(MenuPaths.BuildCheckRun, false, MenuPaths.BuildCheckRunPriority)]
-        private static void RunManually()
+        /// <summary>手動チェック (<see cref="RunManually"/>) の対象範囲。</summary>
+        public enum CheckScope
         {
-            var missingCount = CheckBuildScenes(out _);
+            /// <summary>ビルド時と同じ対象 (Build Settings のシーン・Resources・Addressables と、それらの依存)。</summary>
+            BuildTargets,
+
+            /// <summary>ビルド対象かどうかに関係なく、プロジェクト内の全シーン・全 Prefab と、それらの依存。</summary>
+            AllScenesAndPrefabs,
+        }
+
+        [MenuItem(MenuPaths.BuildCheckRun, false, MenuPaths.BuildCheckRunPriority)]
+        private static void RunBuildTargetsCheckFromMenu()
+        {
+            RunManually(CheckScope.BuildTargets);
+        }
+
+        [MenuItem(MenuPaths.ProjectCheckRun, false, MenuPaths.ProjectCheckRunPriority)]
+        private static void RunProjectCheckFromMenu()
+        {
+            RunManually(CheckScope.AllScenesAndPrefabs);
+        }
+
+        /// <summary>
+        /// ビルドせずに、ビルド時と同じ検査を実行して Missing の件数を返す。
+        /// ファイルを直接読むので、未保存のシーン・アセットは先に保存する (シーンは確認ダイアログを出す)。
+        /// 保存の確認でキャンセルされた場合は検査せずに -1 を返す。
+        /// </summary>
+        public static int RunManually(CheckScope scope)
+        {
+            if (!SaveUnsavedChanges())
+            {
+                Debug.Log($"{LogPrefix} シーンの保存がキャンセルされたため、チェックを中止しました。");
+                return -1;
+            }
+
+            var missingCount = Check(scope, out _);
             if (missingCount == 0)
             {
-                Debug.Log($"{LogPrefix} Missing 参照はありませんでした。");
+                Debug.Log(scope == CheckScope.BuildTargets
+                    ? $"{LogPrefix} Missing 参照はありませんでした。ビルド時のチェックも同じ判定なので、このままビルドできます。"
+                    : $"{LogPrefix} Missing 参照はありませんでした。");
             }
+
+            return missingCount;
+        }
+
+        /// <summary>
+        /// メモリ上の未保存の変更をファイルに書き出す。Inspector で直した直後のマテリアルや Prefab は、
+        /// 保存するまでファイルに古い参照が残っているため。シーンの保存をキャンセルされた場合は false。
+        /// </summary>
+        private static bool SaveUnsavedChanges()
+        {
+            if (!EditorApplication.isPlayingOrWillChangePlaymode &&
+                !EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo())
+            {
+                return false;
+            }
+
+            AssetDatabase.SaveAssets();
+            return true;
         }
 
         public void OnPreprocessBuild(BuildReport report)
@@ -320,7 +382,10 @@ namespace Hidano.MissingReferenceFinder.Editor
                 return;
             }
 
-            var missingCount = CheckBuildScenes(out var breakdown);
+            // 手動チェックと同じく、保存済みの内容を検査する
+            AssetDatabase.SaveAssets();
+
+            var missingCount = Check(CheckScope.BuildTargets, out var breakdown);
             if (missingCount > 0)
             {
                 throw new BuildFailedException(
@@ -328,40 +393,57 @@ namespace Hidano.MissingReferenceFinder.Editor
                     $"内訳: {breakdown}\n" +
                     "Console で \"[Missing\" を検索し、各エラーログを選択すると「GameObject / コンポーネント / フィールド / 対処」の詳細が表示されます。" +
                     "ログをクリックすると該当オブジェクトが選択されます (シーンを開いている場合)。\n" +
-                    $"修正後は {MenuPaths.BuildCheckRun} でビルドせずに再確認できます。");
+                    $"修正後は {MenuPaths.OpenWindow} のウィンドウにある「ビルド対象をチェック」か、{MenuPaths.BuildCheckRun} でビルドせずに再確認できます。");
             }
         }
 
-        /// <summary>
-        /// Build Settings の有効なシーン・Resources フォルダ内のアセット・Addressables のグループのアセットと、
-        /// それらが依存するシーン / Prefab / マテリアルを全て検査し、Missing の総数を返す。
-        /// </summary>
-        private static int CheckBuildScenes(out string breakdown)
+        /// <summary>ファイル検査の対象。シーンと、それ以外 (Prefab / マテリアル) に分けて登録順に持つ。</summary>
+        private sealed class TargetSet
         {
-            var total = 0;
-            var warnings = new WarningCounts();
-            var scenePaths = new List<string>();
-            var sceneUsedBy = new Dictionary<string, List<string>>();
-            var dependencyPaths = new List<string>();
-            var dependencyUsedBy = new Dictionary<string, List<string>>();
-            var fileCounts = new List<(string Path, int Count)>();
-            var targetSummary = new List<string>();
+            public readonly List<string> ScenePaths = new List<string>();
+            public readonly List<string> DependencyPaths = new List<string>();
 
-            // ファイル検査の対象を使用元ラベル付きで登録する (Build Settings のシーンはラベルなし)
-            void AddTarget(string path, string usedByLabel)
+            /// <summary>サマリーログに出す起点の説明 (例: "Build Settings 3 シーン")。</summary>
+            public readonly List<string> Summary = new List<string>();
+
+            /// <summary>設定により検査から外したリモートパッケージ内のファイル。</summary>
+            public readonly HashSet<string> IgnoredRemotePaths = new HashSet<string>();
+
+            private readonly Dictionary<string, List<string>> _usedBy = new Dictionary<string, List<string>>();
+            private readonly bool _ignoreRemotePackages = PackageAssetUtility.IgnoreRemotePackages;
+
+            public int Count => ScenePaths.Count + DependencyPaths.Count;
+
+            public List<string> GetUsedBy(string path)
+            {
+                return _usedBy[path];
+            }
+
+            /// <summary>対象を使用元ラベル付きで登録する (起点そのものはラベルなし)。検査しない種類のファイルは無視する。</summary>
+            public void Add(string path, string usedByLabel)
             {
                 var isScene = path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase);
-                if ((!isScene && !IsCheckedDependency(path)) || !File.Exists(path))
+                if (!isScene && !IsCheckedDependency(path))
                 {
                     return;
                 }
 
-                var (paths, usedByMap) = isScene ? (scenePaths, sceneUsedBy) : (dependencyPaths, dependencyUsedBy);
-                if (!usedByMap.TryGetValue(path, out var usedBy))
+                if (!_usedBy.TryGetValue(path, out var usedBy))
                 {
+                    if (_ignoreRemotePackages && PackageAssetUtility.IsInRemotePackage(path))
+                    {
+                        IgnoredRemotePaths.Add(path);
+                        return;
+                    }
+
+                    if (!File.Exists(path))
+                    {
+                        return;
+                    }
+
                     usedBy = new List<string>();
-                    usedByMap.Add(path, usedBy);
-                    paths.Add(path);
+                    _usedBy.Add(path, usedBy);
+                    (isScene ? ScenePaths : DependencyPaths).Add(path);
                 }
 
                 if (usedByLabel != null && !usedBy.Contains(usedByLabel))
@@ -369,76 +451,36 @@ namespace Hidano.MissingReferenceFinder.Editor
                     usedBy.Add(usedByLabel);
                 }
             }
+        }
 
-            var buildSceneCount = 0;
-            foreach (var buildScene in EditorBuildSettings.scenes)
-            {
-                if (!buildScene.enabled)
-                {
-                    continue;
-                }
+        /// <summary>
+        /// <paramref name="scope"/> の起点と、それらが依存するシーン / Prefab / マテリアルを全て検査し、Missing の総数を返す。
+        /// </summary>
+        private static int Check(CheckScope scope, out string breakdown)
+        {
+            var total = 0;
+            var warnings = new WarningCounts();
+            var fileCounts = new List<(string Path, int Count)>();
+            var targets = new TargetSet();
 
-                if (string.IsNullOrEmpty(buildScene.path) || !File.Exists(buildScene.path))
-                {
-                    Debug.LogWarning($"{LogPrefix} Build Settings に登録されたシーンが見つかりません: {buildScene.path}");
-                    continue;
-                }
-
-                buildSceneCount++;
-                AddTarget(buildScene.path, null);
-
-                var sceneName = Path.GetFileNameWithoutExtension(buildScene.path);
-                foreach (var dependency in AssetDatabase.GetDependencies(buildScene.path, true))
-                {
-                    if (dependency != buildScene.path)
-                    {
-                        AddTarget(dependency, sceneName);
-                    }
-                }
-            }
-
-            targetSummary.Add($"Build Settings {buildSceneCount} シーン");
-
-            var sources = new List<BuildCheckTargets.Source>();
-            if (BuildCheckTargets.IncludeResources)
-            {
-                var resources = BuildCheckTargets.CollectResources();
-                sources.Add(resources);
-                targetSummary.Add($"Resources {resources.Roots.Count} アセット");
-            }
-
-            if (BuildCheckTargets.IncludeAddressables && BuildCheckTargets.AddressablesAvailable)
-            {
-                var addressables = BuildCheckTargets.CollectAddressables();
-                sources.AddRange(addressables);
-                var entryCount = 0;
-                foreach (var source in addressables)
-                {
-                    entryCount += source.Roots.Count;
-                }
-
-                targetSummary.Add($"Addressables {addressables.Count} グループ {entryCount} アセット");
-            }
-
-            foreach (var source in sources)
-            {
-                // GetDependencies は起点自身も返す
-                foreach (var dependency in AssetDatabase.GetDependencies(source.Roots.ToArray(), true))
-                {
-                    AddTarget(dependency, source.Label);
-                }
-            }
-
+            PackageAssetUtility.ClearCache();
             PrefabAssetCache.Clear();
             try
             {
-                var index = 0;
-                var totalFiles = scenePaths.Count + dependencyPaths.Count;
-
-                foreach (var scenePath in scenePaths)
+                if (scope == CheckScope.AllScenesAndPrefabs)
                 {
-                    EditorUtility.DisplayProgressBar("Missing Reference Build Check", scenePath, (float)index++ / totalFiles);
-                    var count = CheckYamlFile(scenePath, true, sceneUsedBy[scenePath], ref warnings);
+                    CollectProjectTargets(targets);
+                }
+                else
+                {
+                    CollectBuildTargets(targets);
+                }
+
+                var index = 0;
+                foreach (var scenePath in targets.ScenePaths)
+                {
+                    EditorUtility.DisplayProgressBar(ProgressTitle, scenePath, (float)index++ / targets.Count);
+                    var count = CheckYamlFile(scenePath, true, targets.GetUsedBy(scenePath), ref warnings);
                     if (count > 0)
                     {
                         fileCounts.Add((scenePath, count));
@@ -447,10 +489,10 @@ namespace Hidano.MissingReferenceFinder.Editor
                     total += count;
                 }
 
-                foreach (var dependencyPath in dependencyPaths)
+                foreach (var dependencyPath in targets.DependencyPaths)
                 {
-                    EditorUtility.DisplayProgressBar("Missing Reference Build Check", dependencyPath, (float)index++ / totalFiles);
-                    var count = CheckYamlFile(dependencyPath, false, dependencyUsedBy[dependencyPath], ref warnings);
+                    EditorUtility.DisplayProgressBar(ProgressTitle, dependencyPath, (float)index++ / targets.Count);
+                    var count = CheckYamlFile(dependencyPath, false, targets.GetUsedBy(dependencyPath), ref warnings);
                     if (count > 0)
                     {
                         fileCounts.Add((dependencyPath, count));
@@ -478,10 +520,10 @@ namespace Hidano.MissingReferenceFinder.Editor
 
             breakdown = breakdownBuilder.Length > 0 ? breakdownBuilder.ToString() : "なし";
 
-            var prefabCount = dependencyPaths.FindAll(path => path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)).Count;
-            var materialCount = dependencyPaths.Count - prefabCount;
-            var summary = $"{LogPrefix} 検査完了: {scenePaths.Count} シーン / {prefabCount} Prefab / {materialCount} マテリアル / Missing {total} 件" +
-                          $" (起点: {string.Join(" / ", targetSummary)})";
+            var prefabCount = targets.DependencyPaths.FindAll(path => path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)).Count;
+            var materialCount = targets.DependencyPaths.Count - prefabCount;
+            var summary = $"{LogPrefix} 検査完了: {targets.ScenePaths.Count} シーン / {prefabCount} Prefab / {materialCount} マテリアル / Missing {total} 件" +
+                          $" (起点: {string.Join(" / ", targets.Summary)})";
             if (warnings.UnusedOverride > 0)
             {
                 summary += $" / 未使用オーバーライド {warnings.UnusedOverride} 件 (警告のみ・ビルドは継続)";
@@ -492,6 +534,11 @@ namespace Hidano.MissingReferenceFinder.Editor
                 summary += $" / 未使用マテリアルプロパティ {warnings.UnusedMaterialProperty} 件 (警告のみ・ビルドは継続)";
             }
 
+            if (targets.IgnoredRemotePaths.Count > 0)
+            {
+                summary += $" / リモートパッケージ内の {targets.IgnoredRemotePaths.Count} ファイルは検査対象外 (設定で無視)";
+            }
+
             if (total > 0)
             {
                 summary += $"\n内訳: {breakdown}";
@@ -499,6 +546,122 @@ namespace Hidano.MissingReferenceFinder.Editor
 
             Debug.Log(summary);
             return total;
+        }
+
+        /// <summary>
+        /// ビルド時の対象: Build Settings の有効なシーン・Resources フォルダ内のアセット・Addressables のグループのアセットと、それらの依存。
+        /// </summary>
+        private static void CollectBuildTargets(TargetSet targets)
+        {
+            var buildSceneCount = 0;
+            foreach (var buildScene in EditorBuildSettings.scenes)
+            {
+                if (!buildScene.enabled)
+                {
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(buildScene.path) || !File.Exists(buildScene.path))
+                {
+                    Debug.LogWarning($"{LogPrefix} Build Settings に登録されたシーンが見つかりません: {buildScene.path}");
+                    continue;
+                }
+
+                buildSceneCount++;
+                targets.Add(buildScene.path, null);
+
+                var sceneName = Path.GetFileNameWithoutExtension(buildScene.path);
+                foreach (var dependency in AssetDatabase.GetDependencies(buildScene.path, true))
+                {
+                    if (dependency != buildScene.path)
+                    {
+                        targets.Add(dependency, sceneName);
+                    }
+                }
+            }
+
+            targets.Summary.Add($"Build Settings {buildSceneCount} シーン");
+
+            var sources = new List<BuildCheckTargets.Source>();
+            if (BuildCheckTargets.IncludeResources)
+            {
+                var resources = BuildCheckTargets.CollectResources();
+                sources.Add(resources);
+                targets.Summary.Add($"Resources {resources.Roots.Count} アセット");
+            }
+
+            if (BuildCheckTargets.IncludeAddressables && BuildCheckTargets.AddressablesAvailable)
+            {
+                var addressables = BuildCheckTargets.CollectAddressables();
+                sources.AddRange(addressables);
+                var entryCount = 0;
+                foreach (var source in addressables)
+                {
+                    entryCount += source.Roots.Count;
+                }
+
+                targets.Summary.Add($"Addressables {addressables.Count} グループ {entryCount} アセット");
+            }
+
+            foreach (var source in sources)
+            {
+                // GetDependencies は起点自身も返す
+                foreach (var dependency in AssetDatabase.GetDependencies(source.Roots.ToArray(), true))
+                {
+                    targets.Add(dependency, source.Label);
+                }
+            }
+        }
+
+        /// <summary>
+        /// プロジェクト全体の対象: Assets 配下と編集できるパッケージ (Embedded / Local) 内の全シーン・全 Prefab と、それらの依存。
+        /// リモートパッケージ内のシーン・Prefab は使われていないものが大半なので起点にはせず、依存として辿り着いたものだけ検査する。
+        /// </summary>
+        private static void CollectProjectTargets(TargetSet targets)
+        {
+            var roots = new List<string>();
+            foreach (var path in AssetDatabase.GetAllAssetPaths())
+            {
+                var isScene = path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase);
+                if (!isScene && !path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var isInAssets = path.StartsWith("Assets/", StringComparison.Ordinal);
+                var isInEditablePackage = path.StartsWith("Packages/", StringComparison.Ordinal) &&
+                                          !PackageAssetUtility.IsInRemotePackage(path);
+                if (isInAssets || isInEditablePackage)
+                {
+                    roots.Add(path);
+                }
+            }
+
+            roots.Sort(StringComparer.Ordinal);
+
+            var sceneCount = 0;
+            for (var i = 0; i < roots.Count; i++)
+            {
+                var root = roots[i];
+                EditorUtility.DisplayProgressBar(ProgressTitle, "対象を収集中: " + root, (float)i / roots.Count);
+                if (root.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
+                {
+                    sceneCount++;
+                }
+
+                targets.Add(root, null);
+
+                var rootName = Path.GetFileName(root);
+                foreach (var dependency in AssetDatabase.GetDependencies(root, true))
+                {
+                    if (dependency != root)
+                    {
+                        targets.Add(dependency, rootName);
+                    }
+                }
+            }
+
+            targets.Summary.Add($"プロジェクト内の全 {sceneCount} シーン・全 {roots.Count - sceneCount} Prefab");
         }
 
         /// <summary>シーンの依存アセットのうち、ファイルを直接読んで検査するもの。</summary>
@@ -1040,12 +1203,18 @@ namespace Hidano.MissingReferenceFinder.Editor
             return value;
         }
 
+        /// <summary>Unity 組み込みリソースや null を表す GUID か (小文字で渡す)。</summary>
+        internal static bool IsBuiltinGuid(string guid)
+        {
+            return BuiltinGuids.Contains(guid);
+        }
+
         /// <summary>
         /// GUID のアセットがプロジェクト内に実在するか。
         /// GUIDToAssetPath は削除済みアセットのパスも Editor を再起動するまで返し続けるため、
         /// OnlyExistingAssets で逆引きして実在を確かめる。
         /// </summary>
-        private static bool AssetExists(string guid)
+        internal static bool AssetExists(string guid)
         {
             var path = AssetDatabase.GUIDToAssetPath(guid);
             return !string.IsNullOrEmpty(path) &&
@@ -1375,8 +1544,8 @@ namespace Hidano.MissingReferenceFinder.Editor
                                     ?? entry.TexturePropertyName;
                 var fix = SerializedFieldUtility.IsHiddenMaterialProperty(material, entry.TexturePropertyName)
                     ? $"対処: このプロパティは Inspector に表示されません (シェーダー側で HideInInspector)。" +
-                      "表示されている他のテクスチャ (URP の _MainTex なら _BaseMap) を設定し直すと連動して更新される場合があります。" +
-                      $"残る場合は {_fileLabel} をテキストエディタで開き、m_SavedProperties > m_TexEnvs の {entry.TexturePropertyName} の m_Texture を {{fileID: 0}} にしてください。"
+                      $"{MenuPaths.OpenWindow} のウィンドウにある「{MaterialRepairButtonLabel}」で参照を None にできます。" +
+                      "表示されている他のテクスチャ (URP の _MainTex なら _BaseMap) を設定し直すと連動して更新される場合もあります。"
                     : $"対処: {MaterialOpenInstruction}Inspector の「{inspectorName}」に正しいテクスチャを設定し直すか、None に戻してください。";
                 return Compose(
                     $"[Missing Texture] {_fileLabel} | Material {materialLabel} | {entry.TexturePropertyName}",
@@ -1408,7 +1577,8 @@ namespace Hidano.MissingReferenceFinder.Editor
                     $"プロパティ: {entry.TexturePropertyName} は現在のシェーダーに存在しません (シェーダーを切り替える前の値が残っているもの)",
                     $"参照先: GUID {entry.Guid} のテクスチャはプロジェクト内に存在しません (削除・移動・meta 再生成の可能性)",
                     "影響: このプロパティは Inspector に表示されず描画にも使われないため、ビルドは止めません。",
-                    $"対処: 消す場合は {_fileLabel} をテキストエディタで開き、m_SavedProperties > m_TexEnvs から {entry.TexturePropertyName} の要素を削除してください。");
+                    $"対処: 消す場合は {MenuPaths.OpenWindow} のウィンドウにある「{MaterialRepairButtonLabel}」を実行するか、" +
+                    "マテリアルの Inspector 右上のメニュー (⋮) → Remove Unused Properties... を実行してください。");
             }
 
             // ---- UnityEvent ----
@@ -1983,7 +2153,13 @@ namespace Hidano.MissingReferenceFinder.Editor
                     return null;
                 }
 
-                return "使用元: " + string.Join(", ", _usedByScenes);
+                if (_usedByScenes.Count <= MaxUsedByLabels)
+                {
+                    return "使用元: " + string.Join(", ", _usedByScenes);
+                }
+
+                return "使用元: " + string.Join(", ", _usedByScenes.GetRange(0, MaxUsedByLabels)) +
+                       $" ほか {_usedByScenes.Count - MaxUsedByLabels} 件";
             }
 
             private static string DescribeGuid(string guid)
