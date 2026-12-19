@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Reflection;
 using System.Text.RegularExpressions;
 using UnityEditor;
 using UnityEngine;
@@ -9,103 +8,162 @@ using UnityEngine;
 namespace Hidano.MissingReferenceFinder.Editor
 {
     /// <summary>
-    /// マテリアルの Inspector に表示されないプロパティに残った、テクスチャの参照切れ (Missing) を修復する。
-    /// - 現在のシェーダーが使わないプロパティ (シェーダーを切り替える前の値): Unity の Remove Unused Properties
-    ///   (マテリアルの Inspector 右上のメニューにある機能) でプロパティごと削除する
-    /// - シェーダーにはあるが [HideInInspector] のプロパティ (URP の _MainTex など): 参照を None にする
-    /// Inspector に表示されるプロパティの参照切れは、正しいテクスチャを人が選ぶ必要があるので触らない。
+    /// マテリアルのテクスチャの参照切れ (Missing) を、存在しなくなったテクスチャ (GUID) ごとにまとめて修復する。
+    /// .meta の削除・再生成でテクスチャの GUID が変わると、そのテクスチャを使う全マテリアルが同じ GUID で参照切れになるため、
+    /// GUID 単位で「別のテクスチャに置き換える」か「None にする」かを選べるようにする。
+    ///
+    /// プロジェクトが git で管理されている場合は、履歴 (<see cref="GitGuidHistory"/>) から以前のパスを調べ、
+    /// GUID が変わった後のテクスチャを置き換えの候補として提示する。
+    ///
     /// 対象は Assets 配下と、編集できるパッケージ (Embedded / Local) 内の .mat ファイル。
+    /// 一覧の表示と操作は <see cref="MissingReferenceFinderWindow"/> が行う。
     /// </summary>
     internal static class MaterialPropertyRepair
     {
         private const string LogPrefix = "[MissingReferenceFinder]";
-        private const string DialogTitle = "マテリアルの修復";
+        private const string ProgressTitle = "マテリアルのテクスチャ参照切れ";
         private const string TexEnvsPath = "m_SavedProperties.m_TexEnvs";
 
         private static readonly Regex GuidRegex =
             new Regex(@"guid:\s*([0-9a-fA-F]{32})", RegexOptions.Compiled);
 
-        /// <summary>Material.RemoveUnusedProperties (internal)。マテリアルのコンテキストメニュー "Remove Unused Properties..." の実体。</summary>
-        private static readonly MethodInfo RemoveUnusedPropertiesMethod = typeof(Material).GetMethod(
-            "RemoveUnusedProperties",
-            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-            null,
-            Type.EmptyTypes,
-            null);
-
-        /// <summary>参照切れのテクスチャを持つマテリアル 1 つ分の内訳 (値はシェーダープロパティ名)。</summary>
-        public sealed class Target
+        /// <summary>存在しなくなったテクスチャを参照しているマテリアル 1 つ分。</summary>
+        public sealed class Usage
         {
             public string Path;
             public Material Material;
 
-            /// <summary>現在のシェーダーに無いプロパティ。</summary>
-            public readonly List<string> UnusedProperties = new List<string>();
-
-            /// <summary>シェーダーにはあるが Inspector に表示されないプロパティ。</summary>
-            public readonly List<string> HiddenProperties = new List<string>();
-
-            /// <summary>Inspector に表示されるプロパティ。修復しない。</summary>
-            public readonly List<string> VisibleProperties = new List<string>();
-
-            public bool IsRepairable => UnusedProperties.Count > 0 || HiddenProperties.Count > 0;
+            /// <summary>参照しているプロパティの表示用ラベル (<see cref="SerializedFieldUtility.GetMaterialPropertyLabel"/>)。</summary>
+            public readonly List<string> PropertyLabels = new List<string>();
         }
 
-        [MenuItem(MenuPaths.MaterialRepairRun, false, MenuPaths.MaterialRepairRunPriority)]
-        public static void RunInteractive()
+        /// <summary>存在しなくなったテクスチャ 1 つ分 (GUID 単位)。</summary>
+        public sealed class LostTexture
+        {
+            public string Guid;
+            public readonly List<Usage> Usages = new List<Usage>();
+
+            /// <summary>Inspector に表示されるプロパティからは参照されていないか (HideInInspector か、現在のシェーダーが使わないプロパティのみ)。</summary>
+            public bool IsHiddenOnly = true;
+
+            /// <summary>git の履歴から分かった以前のパス。分からない場合は null。</summary>
+            public string FormerPath;
+
+            /// <summary>置き換え先。候補が見つかった場合はその候補が入っていて、ウィンドウで変更できる。</summary>
+            public Texture Replacement;
+
+            /// <summary>候補にした理由。候補が無い場合は、見つからなかった理由。</summary>
+            public string CandidateNote;
+        }
+
+        public sealed class ScanResult
+        {
+            public readonly List<LostTexture> Textures = new List<LostTexture>();
+
+            /// <summary>git の履歴を利用できたか。</summary>
+            public bool GitAvailable;
+        }
+
+        /// <summary>テクスチャの参照切れがあるマテリアルを探し、存在しなくなったテクスチャごとにまとめる。</summary>
+        public static ScanResult Find()
         {
             // 候補はファイルから探すので、メモリ上の未保存の変更を先に書き出す
             AssetDatabase.SaveAssets();
+            PackageAssetUtility.ClearCache();
 
-            var targets = FindTargets();
-            var repairable = targets.FindAll(target => target.IsRepairable);
-            var unusedCount = 0;
-            var hiddenCount = 0;
-            var visibleCount = 0;
-            foreach (var target in targets)
+            var result = new ScanResult();
+            try
             {
-                unusedCount += target.UnusedProperties.Count;
-                hiddenCount += target.HiddenProperties.Count;
-                visibleCount += target.VisibleProperties.Count;
+                var byGuid = new Dictionary<string, LostTexture>();
+                var paths = CollectMaterialPaths();
+                var existsCache = new Dictionary<string, bool>();
+                for (var i = 0; i < paths.Count; i++)
+                {
+                    var path = paths[i];
+                    EditorUtility.DisplayProgressBar(ProgressTitle, path, (float)i / paths.Count);
+
+                    // マテリアルを読み込むと参照先のテクスチャまで読み込まれるので、存在しない GUID を含むファイルだけに絞る
+                    if (!ContainsMissingGuid(path, existsCache))
+                    {
+                        continue;
+                    }
+
+                    var material = AssetDatabase.LoadAssetAtPath<Material>(path);
+                    if (material != null)
+                    {
+                        CollectUsages(path, material, byGuid, result.Textures);
+                    }
+                }
+
+                if (result.Textures.Count > 0)
+                {
+                    EditorUtility.DisplayProgressBar(ProgressTitle, "git の履歴から置き換えの候補を探しています...", 1f);
+                    var history = GitGuidHistory.Find(Path.GetDirectoryName(Application.dataPath), byGuid.Keys);
+                    result.GitAvailable = history != null;
+                    if (history != null)
+                    {
+                        foreach (var lost in result.Textures)
+                        {
+                            ResolveCandidate(lost, history.TryGetValue(lost.Guid, out var record) ? record : null);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                EditorUtility.ClearProgressBar();
             }
 
-            var manualNote = visibleCount > 0
-                ? $"\n\nInspector に表示されるプロパティの参照切れ {visibleCount} 件は自動では直しません。チェックのエラーログを見て、正しいテクスチャを設定し直してください。"
-                : string.Empty;
-
-            if (repairable.Count == 0)
-            {
-                EditorUtility.DisplayDialog(
-                    DialogTitle,
-                    "Inspector に表示されないプロパティのテクスチャ参照切れはありませんでした。" + manualNote,
-                    "OK");
-                return;
-            }
-
-            var confirmed = EditorUtility.DisplayDialog(
-                DialogTitle,
-                $"{repairable.Count} 個のマテリアルを修復します。\n\n" +
-                $"・シェーダーが使わないプロパティの参照切れ: {unusedCount} 件\n" +
-                "　→ Unity の Remove Unused Properties を実行します。そのマテリアルに残っている未使用プロパティ (テクスチャ以外も含む) が全て削除されます。\n" +
-                $"・Inspector 非表示 (HideInInspector) のプロパティの参照切れ: {hiddenCount} 件\n" +
-                "　→ 参照を None にします。\n\n" +
-                "対象のマテリアルは Console に出力します。" + manualNote,
-                "修復する",
-                "キャンセル");
-            if (!confirmed)
-            {
-                return;
-            }
-
-            Repair(repairable);
+            return result;
         }
 
-        /// <summary>参照切れのテクスチャを持つマテリアルを探す。</summary>
-        public static List<Target> FindTargets()
+        /// <summary>
+        /// <paramref name="lost"/> を参照している全プロパティを <paramref name="replacement"/> に置き換えて保存する (null なら None にする)。
+        /// 変更したマテリアルの数を返す。
+        /// </summary>
+        public static int Replace(LostTexture lost, Texture replacement)
         {
-            PackageAssetUtility.ClearCache();
-            var targets = new List<Target>();
-            var existsCache = new Dictionary<string, bool>();
+            var changed = 0;
+            foreach (var usage in lost.Usages)
+            {
+                if (usage.Material == null)
+                {
+                    continue;
+                }
+
+                using var serializedObject = new SerializedObject(usage.Material);
+                var texEnvs = serializedObject.FindProperty(TexEnvsPath);
+                if (texEnvs == null || !texEnvs.isArray)
+                {
+                    continue;
+                }
+
+                for (var i = 0; i < texEnvs.arraySize; i++)
+                {
+                    var texture = texEnvs.GetArrayElementAtIndex(i).FindPropertyRelative("second.m_Texture");
+                    if (GetMissingGuid(texture) == lost.Guid)
+                    {
+                        texture.objectReferenceValue = replacement;
+                    }
+                }
+
+                if (serializedObject.ApplyModifiedProperties())
+                {
+                    EditorUtility.SetDirty(usage.Material);
+                    changed++;
+                }
+            }
+
+            AssetDatabase.SaveAssets();
+
+            var source = lost.FormerPath ?? $"GUID {lost.Guid}";
+            var destination = replacement != null ? AssetDatabase.GetAssetPath(replacement) : "None";
+            Debug.Log($"{LogPrefix} テクスチャの参照切れを修復しました: {source} → {destination} ({changed} マテリアル)", replacement);
+            return changed;
+        }
+
+        private static List<string> CollectMaterialPaths()
+        {
             var paths = new List<string>();
             foreach (var path in AssetDatabase.GetAllAssetPaths())
             {
@@ -124,97 +182,7 @@ namespace Hidano.MissingReferenceFinder.Editor
             }
 
             paths.Sort(StringComparer.Ordinal);
-
-            try
-            {
-                for (var i = 0; i < paths.Count; i++)
-                {
-                    var path = paths[i];
-                    EditorUtility.DisplayProgressBar(DialogTitle, path, (float)i / paths.Count);
-
-                    // マテリアルを読み込むと参照先のテクスチャまで読み込まれるので、存在しない GUID を含むファイルだけに絞る
-                    if (!ContainsMissingGuid(path, existsCache))
-                    {
-                        continue;
-                    }
-
-                    var material = AssetDatabase.LoadAssetAtPath<Material>(path);
-                    if (material == null)
-                    {
-                        continue;
-                    }
-
-                    var target = Classify(path, material);
-                    if (target != null)
-                    {
-                        targets.Add(target);
-                    }
-                }
-            }
-            finally
-            {
-                EditorUtility.ClearProgressBar();
-            }
-
-            return targets;
-        }
-
-        /// <summary>修復を実行して保存し、修復したマテリアルの数を返す。</summary>
-        public static int Repair(List<Target> targets)
-        {
-            var repaired = 0;
-            foreach (var target in targets)
-            {
-                if (!target.IsRepairable || target.Material == null)
-                {
-                    continue;
-                }
-
-                var material = target.Material;
-                Undo.RegisterCompleteObjectUndo(material, "Repair Material Properties");
-
-                var removedByUnity = false;
-                if (target.UnusedProperties.Count > 0)
-                {
-                    removedByUnity = RemoveUnusedProperties(material);
-                    if (!removedByUnity)
-                    {
-                        RemoveTexEnvs(material, target.UnusedProperties);
-                    }
-                }
-
-                foreach (var propertyName in target.HiddenProperties)
-                {
-                    material.SetTexture(propertyName, null);
-                }
-
-                EditorUtility.SetDirty(material);
-                repaired++;
-
-                var details = new List<string>();
-                if (target.UnusedProperties.Count > 0)
-                {
-                    details.Add(
-                        (removedByUnity ? "未使用プロパティを削除 (Remove Unused Properties): " : "未使用プロパティの参照切れを削除: ") +
-                        string.Join(", ", target.UnusedProperties));
-                }
-
-                if (target.HiddenProperties.Count > 0)
-                {
-                    details.Add("Inspector 非表示プロパティの参照を None に変更: " + string.Join(", ", target.HiddenProperties));
-                }
-
-                if (target.VisibleProperties.Count > 0)
-                {
-                    details.Add("未修復 (Inspector で設定し直してください): " + string.Join(", ", target.VisibleProperties));
-                }
-
-                Debug.Log($"{LogPrefix} マテリアルを修復しました: {target.Path}\n  " + string.Join("\n  ", details), material);
-            }
-
-            AssetDatabase.SaveAssets();
-            Debug.Log($"{LogPrefix} マテリアルの修復完了: {repaired} 個");
-            return repaired;
+            return paths;
         }
 
         private static bool ContainsMissingGuid(string assetPath, Dictionary<string, bool> existsCache)
@@ -247,66 +215,7 @@ namespace Hidano.MissingReferenceFinder.Editor
             return false;
         }
 
-        /// <summary>参照切れのテクスチャをプロパティの種類ごとに分ける。参照切れが無ければ null。</summary>
-        private static Target Classify(string path, Material material)
-        {
-            using var serializedObject = new SerializedObject(material);
-            var texEnvs = serializedObject.FindProperty(TexEnvsPath);
-            if (texEnvs == null || !texEnvs.isArray)
-            {
-                return null;
-            }
-
-            var target = new Target { Path = path, Material = material };
-            for (var i = 0; i < texEnvs.arraySize; i++)
-            {
-                var element = texEnvs.GetArrayElementAtIndex(i);
-                var propertyName = element.FindPropertyRelative("first")?.stringValue;
-                var texture = element.FindPropertyRelative("second.m_Texture");
-                if (string.IsNullOrEmpty(propertyName) || !SerializedFieldUtility.IsMissingReference(texture))
-                {
-                    continue;
-                }
-
-                if (SerializedFieldUtility.IsUnusedMaterialProperty(material, propertyName))
-                {
-                    target.UnusedProperties.Add(propertyName);
-                }
-                else if (SerializedFieldUtility.IsHiddenMaterialProperty(material, propertyName))
-                {
-                    target.HiddenProperties.Add(propertyName);
-                }
-                else
-                {
-                    target.VisibleProperties.Add(propertyName);
-                }
-            }
-
-            var total = target.UnusedProperties.Count + target.HiddenProperties.Count + target.VisibleProperties.Count;
-            return total > 0 ? target : null;
-        }
-
-        private static bool RemoveUnusedProperties(Material material)
-        {
-            if (RemoveUnusedPropertiesMethod == null)
-            {
-                return false;
-            }
-
-            try
-            {
-                RemoveUnusedPropertiesMethod.Invoke(material, null);
-                return true;
-            }
-            catch (Exception exception)
-            {
-                Debug.LogWarning($"{LogPrefix} Remove Unused Properties を実行できなかったため、参照切れのプロパティだけを削除します: {exception.Message}", material);
-                return false;
-            }
-        }
-
-        /// <summary>Remove Unused Properties が使えない場合の代替。指定したプロパティのテクスチャ要素だけを削除する。</summary>
-        private static void RemoveTexEnvs(Material material, List<string> propertyNames)
+        private static void CollectUsages(string path, Material material, Dictionary<string, LostTexture> byGuid, List<LostTexture> textures)
         {
             using var serializedObject = new SerializedObject(material);
             var texEnvs = serializedObject.FindProperty(TexEnvsPath);
@@ -315,16 +224,116 @@ namespace Hidano.MissingReferenceFinder.Editor
                 return;
             }
 
-            for (var i = texEnvs.arraySize - 1; i >= 0; i--)
+            for (var i = 0; i < texEnvs.arraySize; i++)
             {
-                var propertyName = texEnvs.GetArrayElementAtIndex(i).FindPropertyRelative("first")?.stringValue;
-                if (propertyNames.Contains(propertyName))
+                var element = texEnvs.GetArrayElementAtIndex(i);
+                var propertyName = element.FindPropertyRelative("first")?.stringValue;
+                var guid = GetMissingGuid(element.FindPropertyRelative("second.m_Texture"));
+                if (guid == null || string.IsNullOrEmpty(propertyName))
                 {
-                    texEnvs.DeleteArrayElementAtIndex(i);
+                    continue;
+                }
+
+                if (!byGuid.TryGetValue(guid, out var lost))
+                {
+                    lost = new LostTexture { Guid = guid };
+                    byGuid.Add(guid, lost);
+                    textures.Add(lost);
+                }
+
+                var usage = lost.Usages.Count > 0 ? lost.Usages[lost.Usages.Count - 1] : null;
+                if (usage == null || usage.Material != material)
+                {
+                    usage = new Usage { Path = path, Material = material };
+                    lost.Usages.Add(usage);
+                }
+
+                usage.PropertyLabels.Add(SerializedFieldUtility.GetMaterialPropertyLabel(material, propertyName));
+                if (!SerializedFieldUtility.IsUnusedMaterialProperty(material, propertyName) &&
+                    !SerializedFieldUtility.IsHiddenMaterialProperty(material, propertyName))
+                {
+                    lost.IsHiddenOnly = false;
+                }
+            }
+        }
+
+        /// <summary>参照切れ (Missing) の参照が指している GUID (小文字)。参照切れでなければ null。</summary>
+        private static string GetMissingGuid(SerializedProperty reference)
+        {
+            // 参照先が存在しなくても、instanceID からファイル上の GUID を引ける
+            if (!SerializedFieldUtility.IsMissingReference(reference) ||
+                !AssetDatabase.TryGetGUIDAndLocalFileIdentifier(reference.objectReferenceInstanceIDValue, out var guid, out long _))
+            {
+                return null;
+            }
+
+            return guid.ToLowerInvariant();
+        }
+
+        /// <summary>
+        /// 履歴から置き換えの候補を決める。確度の高い順に、
+        /// GUID が書き換えられたアセット → 以前のパスに現在あるテクスチャ → 内容が同じファイル → 同名のテクスチャ (1 つだけの場合)。
+        /// </summary>
+        private static void ResolveCandidate(LostTexture lost, GitGuidHistory.Record record)
+        {
+            if (record == null)
+            {
+                lost.CandidateNote = "git の履歴にこの GUID が見つかりません (.meta がコミットされていなかった可能性)";
+                return;
+            }
+
+            lost.FormerPath = record.FormerPath;
+
+            var replacedPath = record.ReplacedByGuid != null && MissingReferenceBuildCheck.AssetExists(record.ReplacedByGuid)
+                ? AssetDatabase.GUIDToAssetPath(record.ReplacedByGuid)
+                : null;
+            if (TrySetCandidate(lost, replacedPath, "同じファイルの GUID が書き換えられています") ||
+                TrySetCandidate(lost, record.FormerPath, "以前と同じパスにテクスチャがあります (GUID が変わっています)") ||
+                TrySetCandidate(lost, record.SameContentPath, "内容が同じファイルが別のパスにあります (移動・名前変更)"))
+            {
+                return;
+            }
+
+            var sameNamePaths = FindTexturesByName(Path.GetFileNameWithoutExtension(record.FormerPath));
+            if (sameNamePaths.Count == 1)
+            {
+                TrySetCandidate(lost, sameNamePaths[0], "同名のテクスチャが別のパスにあります (内容は異なります)");
+            }
+            else
+            {
+                lost.CandidateNote = sameNamePaths.Count == 0
+                    ? "以前のファイルに当たるテクスチャが見つかりません (削除された可能性)"
+                    : $"同名のテクスチャが {sameNamePaths.Count} 個あるため、候補を絞れません";
+            }
+        }
+
+        private static bool TrySetCandidate(LostTexture lost, string path, string note)
+        {
+            var texture = string.IsNullOrEmpty(path) ? null : AssetDatabase.LoadAssetAtPath<Texture>(path);
+            if (texture == null)
+            {
+                return false;
+            }
+
+            lost.Replacement = texture;
+            lost.CandidateNote = note;
+            return true;
+        }
+
+        private static List<string> FindTexturesByName(string name)
+        {
+            var paths = new List<string>();
+            foreach (var guid in AssetDatabase.FindAssets("t:Texture " + name))
+            {
+                var path = AssetDatabase.GUIDToAssetPath(guid);
+                if (string.Equals(Path.GetFileNameWithoutExtension(path), name, StringComparison.OrdinalIgnoreCase) &&
+                    !paths.Contains(path))
+                {
+                    paths.Add(path);
                 }
             }
 
-            serializedObject.ApplyModifiedPropertiesWithoutUndo();
+            return paths;
         }
     }
 }

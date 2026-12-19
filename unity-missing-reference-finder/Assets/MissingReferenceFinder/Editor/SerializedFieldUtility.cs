@@ -11,7 +11,7 @@ using Object = UnityEngine.Object;
 namespace Hidano.MissingReferenceFinder.Editor
 {
     /// <summary>
-    /// <see cref="MissingReferenceScanner"/> と <see cref="MissingReferenceBuildCheck"/> が共有する、
+    /// <see cref="MissingReferenceBuildCheck"/> と <see cref="MaterialPropertyRepair"/> が使う、
     /// Serialize されたフィールドの型解決・UnityEvent の関数検証・マテリアルのプロパティ判定。
     /// </summary>
     internal static class SerializedFieldUtility
@@ -311,26 +311,29 @@ namespace Hidano.MissingReferenceFinder.Editor
                    (shader.GetPropertyFlags(index) & UnityEngine.Rendering.ShaderPropertyFlags.HideInInspector) != 0;
         }
 
-        /// <summary>シェーダーでの表示名 (例: "_BaseMap" → "Base Map")。分からない場合は null。</summary>
-        public static string GetMaterialPropertyDisplayName(Material material, string propertyName)
+        /// <summary>
+        /// ログやウィンドウに出すプロパティ名。Inspector に表示されるプロパティは、シェーダーで付けられた表示名
+        /// (例: "_BumpMap" → "Normal Map") を返す。Inspector に表示されないプロパティ (HideInInspector /
+        /// 現在のシェーダーに無い) は表示名を見ても探せないので、プロパティ名のまま返す。
+        /// 独自の Inspector (ShaderGUI) を持つシェーダーは、Inspector 上のラベルがシェーダーの表示名と異なる場合がある
+        /// (例: URP/Lit の "_BaseMap" は表示名が "Albedo"、Inspector 上は "Base Map")。
+        /// </summary>
+        public static string GetMaterialPropertyLabel(Material material, string propertyName)
         {
             var shader = material != null ? material.shader : null;
             if (shader == null || string.IsNullOrEmpty(propertyName))
             {
-                return null;
+                return propertyName;
             }
 
             var index = shader.FindPropertyIndex(propertyName);
-            return index < 0 ? null : shader.GetPropertyDescription(index);
-        }
+            if (index < 0 || (shader.GetPropertyFlags(index) & UnityEngine.Rendering.ShaderPropertyFlags.HideInInspector) != 0)
+            {
+                return propertyName;
+            }
 
-        /// <summary>"_BaseMap (Inspector 表示名: Base Map)" のような表示用文字列。</summary>
-        public static string DescribeMaterialProperty(Material material, string propertyName)
-        {
-            var displayName = GetMaterialPropertyDisplayName(material, propertyName);
-            return string.IsNullOrEmpty(displayName) || displayName == propertyName
-                ? propertyName
-                : $"{propertyName} (Inspector 表示名: {displayName})";
+            var displayName = shader.GetPropertyDescription(index);
+            return string.IsNullOrEmpty(displayName) ? propertyName : displayName;
         }
     }
 }
