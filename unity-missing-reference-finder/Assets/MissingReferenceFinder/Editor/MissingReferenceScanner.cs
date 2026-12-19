@@ -21,17 +21,24 @@ namespace Hidano.MissingReferenceFinder.Editor
             /// <summary>None (未設定) も報告するか。</summary>
             public bool ReportNone;
 
-            /// <summary>MonoBehaviour のみを対象にするか。false の場合は組み込みコンポーネントも検査する。</summary>
+            /// <summary>
+            /// None の報告を MonoBehaviour に限るか。false の場合は Renderer や Camera などの組み込みコンポーネントの None も報告する。
+            /// Missing はビルド時のチェック (<see cref="MissingReferenceBuildCheck"/>) と同じく、この設定に関わらず全コンポーネントで報告する。
+            /// </summary>
             public bool MonoBehaviourOnly;
 
             /// <summary>非アクティブな GameObject も対象にするか。</summary>
             public bool IncludeInactive;
 
-            /// <summary>
-            /// コンポーネントが参照するマテリアルのテクスチャも検査するか。
-            /// <see cref="MonoBehaviourOnly"/> に関わらず Renderer などの組み込みコンポーネントが参照するマテリアルも対象にする。
-            /// </summary>
+            /// <summary>コンポーネントが参照するマテリアルのテクスチャも検査するか。</summary>
             public bool CheckMaterials;
+
+            /// <summary>
+            /// リモートパッケージ (<see cref="PackageAssetUtility.IsInRemotePackage"/>) 内のアセットが持つ Missing を無視するか。
+            /// パッケージ内の Prefab のインスタンスが元 Prefab から引き継いだ値と、パッケージ内のマテリアルが対象。
+            /// シーン上で設定した値 (オーバーライド) は対象外。
+            /// </summary>
+            public bool IgnoreRemotePackages;
 
             /// <summary>進捗バーを表示するか。</summary>
             public bool ShowProgressBar;
@@ -82,6 +89,9 @@ namespace Hidano.MissingReferenceFinder.Editor
 
         private const string PersistentCallsSuffix = ".m_PersistentCalls.m_Calls";
         private const string TexEnvsPath = "m_SavedProperties.m_TexEnvs";
+
+        /// <summary>Prefab の入れ子・Variant を元へ辿る際の無限ループ防止用。</summary>
+        private const int MaxPrefabDepth = 32;
 
         /// <summary>現在ロードされている全シーンを走査する。</summary>
         public static Result ScanLoadedScenes(in Options options)
@@ -192,22 +202,18 @@ namespace Hidano.MissingReferenceFinder.Editor
                         continue;
                     }
 
-                    // MonoBehaviour のみの場合も、マテリアルは Renderer などの組み込みコンポーネントから集める
-                    var reportReferences = !options.MonoBehaviourOnly || component is MonoBehaviour;
-                    if (!reportReferences && !options.CheckMaterials)
-                    {
-                        continue;
-                    }
-
-                    if (reportReferences)
-                    {
-                        result.ComponentCount++;
-                    }
-
-                    ScanComponent(component, reportReferences, options.ReportNone, options.CheckMaterials ? materials : null, ref result);
+                    // Missing はビルド時のチェックと同じく全コンポーネントで報告する。None だけ MonoBehaviour に絞れる
+                    var reportNone = options.ReportNone && (!options.MonoBehaviourOnly || component is MonoBehaviour);
+                    result.ComponentCount++;
+                    ScanComponent(
+                        component,
+                        reportNone,
+                        options.IgnoreRemotePackages,
+                        options.CheckMaterials ? materials : null,
+                        ref result);
                 }
 
-                result.MissingScriptCount += ReportMissingScripts(root);
+                result.MissingScriptCount += ReportMissingScripts(root, options.IgnoreRemotePackages);
             }
 
             return result;
@@ -215,8 +221,8 @@ namespace Hidano.MissingReferenceFinder.Editor
 
         private static void ScanComponent(
             Component component,
-            bool reportReferences,
             bool reportNone,
+            bool ignoreRemotePackages,
             Dictionary<Material, GameObject> materials,
             ref Result result)
         {
@@ -234,9 +240,9 @@ namespace Hidano.MissingReferenceFinder.Editor
                     enterChildren = false;
                 }
 
-                if (reportReferences && property.isArray && property.propertyPath.EndsWith(PersistentCallsSuffix))
+                if (property.isArray && property.propertyPath.EndsWith(PersistentCallsSuffix))
                 {
-                    ScanPersistentCalls(component, property, reportNone, ref result);
+                    ScanPersistentCalls(component, property, reportNone, ignoreRemotePackages, ref result);
                 }
 
                 if (property.propertyType != SerializedPropertyType.ObjectReference)
@@ -260,15 +266,15 @@ namespace Hidano.MissingReferenceFinder.Editor
                     continue;
                 }
 
-                if (!reportReferences)
-                {
-                    continue;
-                }
-
                 // 参照先の instanceID が残っているのに解決できない = Missing
                 var isMissing = property.objectReferenceInstanceIDValue != 0;
                 if (isMissing)
                 {
+                    if (ignoreRemotePackages && IsValueOwnedByRemotePackage(component, property.propertyPath))
+                    {
+                        continue;
+                    }
+
                     result.MissingCount++;
                     Debug.LogError(FormatMessage("Missing", component, property), component.gameObject);
                 }
@@ -281,7 +287,12 @@ namespace Hidano.MissingReferenceFinder.Editor
         }
 
         /// <summary>UnityEvent の m_PersistentCalls.m_Calls を走査し、呼び出し先の関数が存在しないものを報告する。</summary>
-        private static void ScanPersistentCalls(Component component, SerializedProperty calls, bool reportNone, ref Result result)
+        private static void ScanPersistentCalls(
+            Component component,
+            SerializedProperty calls,
+            bool reportNone,
+            bool ignoreRemotePackages,
+            ref Result result)
         {
             var eventPath = calls.propertyPath.Substring(0, calls.propertyPath.Length - PersistentCallsSuffix.Length);
             var eventType = SerializedFieldUtility.GetFieldType(component.GetType(), eventPath);
@@ -326,6 +337,11 @@ namespace Hidano.MissingReferenceFinder.Editor
                     continue;
                 }
 
+                if (ignoreRemotePackages && IsValueOwnedByRemotePackage(component, call.propertyPath + ".m_MethodName"))
+                {
+                    continue;
+                }
+
                 result.MissingFunctionCount++;
                 Debug.LogError(
                     $"[Missing Function] {GetHierarchyPath(component.gameObject)} <{component.GetType().Name}> " +
@@ -345,6 +361,11 @@ namespace Hidano.MissingReferenceFinder.Editor
                 if (options.ShowProgressBar)
                 {
                     EditorUtility.DisplayProgressBar("Missing Reference Finder", material.name, (float)index++ / materials.Count);
+                }
+
+                if (options.IgnoreRemotePackages && PackageAssetUtility.IsInRemotePackage(AssetDatabase.GetAssetPath(material)))
+                {
+                    continue;
                 }
 
                 result.MaterialCount++;
@@ -373,7 +394,7 @@ namespace Hidano.MissingReferenceFinder.Editor
                 var element = texEnvs.GetArrayElementAtIndex(i);
                 var propertyName = element.FindPropertyRelative("first")?.stringValue;
                 var texture = element.FindPropertyRelative("second.m_Texture");
-                if (texture == null || texture.objectReferenceValue != null || texture.objectReferenceInstanceIDValue == 0)
+                if (!SerializedFieldUtility.IsMissingReference(texture))
                 {
                     continue;
                 }
@@ -400,7 +421,56 @@ namespace Hidano.MissingReferenceFinder.Editor
             }
         }
 
-        private static int ReportMissingScripts(GameObject root)
+        /// <summary>
+        /// コンポーネントのプロパティの値を保持しているアセットが、リモートパッケージ内にあるか。
+        /// Prefab インスタンスでオーバーライドしていない値は元 Prefab が保持しているので、入れ子・Variant を元へ辿って判定する。
+        /// シーン上で設定した値は false。
+        /// </summary>
+        private static bool IsValueOwnedByRemotePackage(Object target, string propertyPath)
+        {
+            var current = target;
+            for (var depth = 0; depth < MaxPrefabDepth; depth++)
+            {
+                var source = PrefabUtility.GetCorrespondingObjectFromSource(current);
+                if (source == null)
+                {
+                    break;
+                }
+
+                using (var serializedObject = new SerializedObject(current))
+                {
+                    var property = serializedObject.FindProperty(propertyPath);
+                    if (property == null || property.prefabOverride)
+                    {
+                        break;
+                    }
+                }
+
+                current = source;
+            }
+
+            return PackageAssetUtility.IsInRemotePackage(AssetDatabase.GetAssetPath(current));
+        }
+
+        /// <summary>GameObject の Missing Script が、リモートパッケージ内の Prefab に元からあるものか。</summary>
+        private static bool IsMissingScriptOwnedByRemotePackage(GameObject gameObject)
+        {
+            var current = gameObject;
+            for (var depth = 0; depth < MaxPrefabDepth; depth++)
+            {
+                var source = PrefabUtility.GetCorrespondingObjectFromSource(current);
+                if (source == null || GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(source) == 0)
+                {
+                    break;
+                }
+
+                current = source;
+            }
+
+            return PackageAssetUtility.IsInRemotePackage(AssetDatabase.GetAssetPath(current));
+        }
+
+        private static int ReportMissingScripts(GameObject root, bool ignoreRemotePackages)
         {
             var count = 0;
             var transforms = root.GetComponentsInChildren<Transform>(true);
@@ -408,6 +478,11 @@ namespace Hidano.MissingReferenceFinder.Editor
             {
                 var gameObject = transform.gameObject;
                 var missing = GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(gameObject);
+                if (missing > 0 && ignoreRemotePackages && IsMissingScriptOwnedByRemotePackage(gameObject))
+                {
+                    continue;
+                }
+
                 for (var i = 0; i < missing; i++)
                 {
                     count++;
