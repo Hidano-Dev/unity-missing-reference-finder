@@ -21,7 +21,7 @@ namespace Hidano.MissingReferenceFinder.Editor
     /// UnityEvent の呼び出し先の関数が存在しないもの (= Missing Function) を検出してビルドを中止する。
     ///
     /// ビルド中に読み込まれるシーンでは Missing 参照が解決済みになっており instanceID ベースの判定が効かないため、
-    /// メモリ上の走査 (<see cref="MissingReferenceScanner"/>) ではなくファイル上の GUID を検査する。
+    /// メモリ上のオブジェクトではなくファイル上の GUID を検査する。
     ///
     /// ログには「どのファイルの / どの GameObject (階層パス) の / 上から何番目のどのコンポーネントの / どのフィールド」が
     /// 壊れているかと、その対処法を出力する。Prefab インスタンス内のオブジェクトは元 Prefab を読み込んで名前を解決する。
@@ -29,8 +29,8 @@ namespace Hidano.MissingReferenceFinder.Editor
     /// 有効/無効はメニュー (Tools/Hidano/MissingReferenceFinder/Check Missing References On Build) または
     /// <see cref="MissingReferenceFinderWindow"/> から切り替えられる。
     ///
-    /// ビルドせずに同じ検査をする場合は <see cref="RunManually"/> を使う (ウィンドウのボタンとメニューもこれを呼ぶ)。
-    /// ビルド時と同じ処理・同じ設定で検査するので、エラーが 0 件ならビルド時のチェックも通る。
+    /// 同じ検査を、開いているシーンやプロジェクト全体を対象に手動で実行する場合は <see cref="RunManually"/> を使う
+    /// (ウィンドウのボタンとメニューもこれを呼ぶ)。
     /// </summary>
     public sealed class MissingReferenceBuildCheck : IPreprocessBuildWithReport
     {
@@ -41,8 +41,11 @@ namespace Hidano.MissingReferenceFinder.Editor
         /// <summary>ログの「使用元」に並べる最大数。プロジェクト全体の検査では共有マテリアルの使用元が数百になるため。</summary>
         private const int MaxUsedByLabels = 8;
 
-        /// <summary>ログの対処法で案内する、<see cref="MissingReferenceFinderWindow"/> のマテリアル修復ボタンの表示名。</summary>
-        internal const string MaterialRepairButtonLabel = "Inspector に表示されないテクスチャ参照切れを修復";
+        /// <summary>ログの対処法で案内する、<see cref="MissingReferenceFinderWindow"/> のマテリアル修復の見出し。</summary>
+        internal const string MaterialRepairSectionLabel = "マテリアルのテクスチャ参照切れ";
+
+        /// <summary>ログの対処法で案内する、<see cref="MissingReferenceFinderWindow"/> のプロジェクト全体チェックのボタンの表示名。</summary>
+        internal const string ProjectCheckButtonLabel = "プロジェクト全体をチェック";
 
         /// <summary>階層パス解決時の無限ループ防止用。</summary>
         private const int MaxPathDepth = 64;
@@ -313,30 +316,27 @@ namespace Hidano.MissingReferenceFinder.Editor
             return true;
         }
 
-        /// <summary>手動チェック (<see cref="RunManually"/>) の対象範囲。</summary>
+        /// <summary>検査の対象範囲。</summary>
         public enum CheckScope
         {
-            /// <summary>ビルド時と同じ対象 (Build Settings のシーン・Resources・Addressables と、それらの依存)。</summary>
+            /// <summary>ビルド時の対象 (Build Settings のシーン・Resources・Addressables と、それらの依存)。</summary>
             BuildTargets,
 
-            /// <summary>ビルド対象かどうかに関係なく、プロジェクト内の全シーン・全 Prefab と、それらの依存。</summary>
-            AllScenesAndPrefabs,
-        }
+            /// <summary>現在開いているシーンと、それらの依存。</summary>
+            OpenScenes,
 
-        [MenuItem(MenuPaths.BuildCheckRun, false, MenuPaths.BuildCheckRunPriority)]
-        private static void RunBuildTargetsCheckFromMenu()
-        {
-            RunManually(CheckScope.BuildTargets);
+            /// <summary>ビルド対象かどうかに関係なく、プロジェクト内の全シーン・全 Prefab・全マテリアルと、それらの依存。</summary>
+            Project,
         }
 
         [MenuItem(MenuPaths.ProjectCheckRun, false, MenuPaths.ProjectCheckRunPriority)]
         private static void RunProjectCheckFromMenu()
         {
-            RunManually(CheckScope.AllScenesAndPrefabs);
+            RunManually(CheckScope.Project);
         }
 
         /// <summary>
-        /// ビルドせずに、ビルド時と同じ検査を実行して Missing の件数を返す。
+        /// ビルドせずに、ビルド時と同じ判定の検査を実行して Missing の件数を返す。
         /// ファイルを直接読むので、未保存のシーン・アセットは先に保存する (シーンは確認ダイアログを出す)。
         /// 保存の確認でキャンセルされた場合は検査せずに -1 を返す。
         /// </summary>
@@ -351,9 +351,7 @@ namespace Hidano.MissingReferenceFinder.Editor
             var missingCount = Check(scope, out _);
             if (missingCount == 0)
             {
-                Debug.Log(scope == CheckScope.BuildTargets
-                    ? $"{LogPrefix} Missing 参照はありませんでした。ビルド時のチェックも同じ判定なので、このままビルドできます。"
-                    : $"{LogPrefix} Missing 参照はありませんでした。");
+                Debug.Log($"{LogPrefix} Missing 参照はありませんでした。");
             }
 
             return missingCount;
@@ -393,7 +391,7 @@ namespace Hidano.MissingReferenceFinder.Editor
                     $"内訳: {breakdown}\n" +
                     "Console で \"[Missing\" を検索し、各エラーログを選択すると「GameObject / コンポーネント / フィールド / 対処」の詳細が表示されます。" +
                     "ログをクリックすると該当オブジェクトが選択されます (シーンを開いている場合)。\n" +
-                    $"修正後は {MenuPaths.OpenWindow} のウィンドウにある「ビルド対象をチェック」か、{MenuPaths.BuildCheckRun} でビルドせずに再確認できます。");
+                    $"修正後は {MenuPaths.OpenWindow} のウィンドウにある「{ProjectCheckButtonLabel}」でビルドせずに再確認できます。");
             }
         }
 
@@ -467,13 +465,17 @@ namespace Hidano.MissingReferenceFinder.Editor
             PrefabAssetCache.Clear();
             try
             {
-                if (scope == CheckScope.AllScenesAndPrefabs)
+                switch (scope)
                 {
-                    CollectProjectTargets(targets);
-                }
-                else
-                {
-                    CollectBuildTargets(targets);
+                    case CheckScope.OpenScenes:
+                        CollectOpenSceneTargets(targets);
+                        break;
+                    case CheckScope.Project:
+                        CollectProjectTargets(targets);
+                        break;
+                    default:
+                        CollectBuildTargets(targets);
+                        break;
                 }
 
                 var index = 0;
@@ -613,9 +615,43 @@ namespace Hidano.MissingReferenceFinder.Editor
             }
         }
 
+        /// <summary>開いているシーンの対象: 現在ロードされている保存済みのシーンと、それらの依存。</summary>
+        private static void CollectOpenSceneTargets(TargetSet targets)
+        {
+            var sceneCount = 0;
+            for (var i = 0; i < SceneManager.sceneCount; i++)
+            {
+                var scene = SceneManager.GetSceneAt(i);
+                if (!scene.isLoaded)
+                {
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(scene.path) || !File.Exists(scene.path))
+                {
+                    var sceneLabel = string.IsNullOrEmpty(scene.name) ? "Untitled" : scene.name;
+                    Debug.LogWarning($"{LogPrefix} 一度も保存されていないシーン ({sceneLabel}) はファイルが無いため検査できません。保存してから実行してください。");
+                    continue;
+                }
+
+                sceneCount++;
+                targets.Add(scene.path, null);
+                foreach (var dependency in AssetDatabase.GetDependencies(scene.path, true))
+                {
+                    if (dependency != scene.path)
+                    {
+                        targets.Add(dependency, scene.name);
+                    }
+                }
+            }
+
+            targets.Summary.Add($"開いている {sceneCount} シーン");
+        }
+
         /// <summary>
-        /// プロジェクト全体の対象: Assets 配下と編集できるパッケージ (Embedded / Local) 内の全シーン・全 Prefab と、それらの依存。
-        /// リモートパッケージ内のシーン・Prefab は使われていないものが大半なので起点にはせず、依存として辿り着いたものだけ検査する。
+        /// プロジェクト全体の対象: Assets 配下と編集できるパッケージ (Embedded / Local) 内の全シーン・全 Prefab・全マテリアルと、それらの依存。
+        /// ビルド時の対象は基本的にこの中に含まれるので、ここでエラーが 0 件ならビルド時のチェックも通る。
+        /// リモートパッケージ内のファイルは使われていないものが大半なので起点にはせず、依存として辿り着いたものだけ検査する。
         /// </summary>
         private static void CollectProjectTargets(TargetSet targets)
         {
@@ -623,7 +659,7 @@ namespace Hidano.MissingReferenceFinder.Editor
             foreach (var path in AssetDatabase.GetAllAssetPaths())
             {
                 var isScene = path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase);
-                if (!isScene && !path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                if (!isScene && !IsCheckedDependency(path))
                 {
                     continue;
                 }
@@ -640,6 +676,7 @@ namespace Hidano.MissingReferenceFinder.Editor
             roots.Sort(StringComparer.Ordinal);
 
             var sceneCount = 0;
+            var prefabCount = 0;
             for (var i = 0; i < roots.Count; i++)
             {
                 var root = roots[i];
@@ -647,6 +684,10 @@ namespace Hidano.MissingReferenceFinder.Editor
                 if (root.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
                 {
                     sceneCount++;
+                }
+                else if (root.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                {
+                    prefabCount++;
                 }
 
                 targets.Add(root, null);
@@ -661,10 +702,11 @@ namespace Hidano.MissingReferenceFinder.Editor
                 }
             }
 
-            targets.Summary.Add($"プロジェクト内の全 {sceneCount} シーン・全 {roots.Count - sceneCount} Prefab");
+            targets.Summary.Add(
+                $"プロジェクト内の全 {sceneCount} シーン・全 {prefabCount} Prefab・全 {roots.Count - sceneCount - prefabCount} マテリアル");
         }
 
-        /// <summary>シーンの依存アセットのうち、ファイルを直接読んで検査するもの。</summary>
+        /// <summary>シーン以外で、ファイルを直接読んで検査するもの。</summary>
         private static bool IsCheckedDependency(string path)
         {
             return path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) ||
@@ -1539,20 +1581,34 @@ namespace Hidano.MissingReferenceFinder.Editor
                         $"対処: {MaterialOpenInstruction}Inspector の「{displayName}」に正しいアセットを設定し直してください。");
                 }
 
-                var propertyLabel = SerializedFieldUtility.DescribeMaterialProperty(material, entry.TexturePropertyName);
-                var inspectorName = SerializedFieldUtility.GetMaterialPropertyDisplayName(material, entry.TexturePropertyName)
-                                    ?? entry.TexturePropertyName;
-                var fix = SerializedFieldUtility.IsHiddenMaterialProperty(material, entry.TexturePropertyName)
-                    ? $"対処: このプロパティは Inspector に表示されません (シェーダー側で HideInInspector)。" +
-                      $"{MenuPaths.OpenWindow} のウィンドウにある「{MaterialRepairButtonLabel}」で参照を None にできます。" +
-                      "表示されている他のテクスチャ (URP の _MainTex なら _BaseMap) を設定し直すと連動して更新される場合もあります。"
-                    : $"対処: {MaterialOpenInstruction}Inspector の「{inspectorName}」に正しいテクスチャを設定し直すか、None に戻してください。";
+                // Inspector に表示されるプロパティは、Inspector で探せるようにシェーダーでの表示名で案内する
+                var propertyLabel = SerializedFieldUtility.GetMaterialPropertyLabel(material, entry.TexturePropertyName);
+                var isHidden = SerializedFieldUtility.IsHiddenMaterialProperty(material, entry.TexturePropertyName);
+                string propertyLine;
+                if (isHidden)
+                {
+                    propertyLine = $"プロパティ: {propertyLabel} (Inspector に表示されないプロパティ)";
+                }
+                else if (propertyLabel != entry.TexturePropertyName)
+                {
+                    propertyLine = $"プロパティ: {propertyLabel} (シェーダー上の名前: {entry.TexturePropertyName})";
+                }
+                else
+                {
+                    propertyLine = "プロパティ: " + propertyLabel;
+                }
+
+                var repairGuide = $"{MenuPaths.OpenWindow} のウィンドウにある「{MaterialRepairSectionLabel}」では、" +
+                                  "同じテクスチャを参照している全マテリアルを、まとめて置き換えるか None にできます (git の履歴から置き換えの候補を探します)。";
+                var fix = isHidden
+                    ? "対処: このプロパティは Inspector に表示されないため (シェーダー側で HideInInspector)、Inspector からは直せません。" + repairGuide
+                    : $"対処: {MaterialOpenInstruction}Inspector の「{propertyLabel}」に正しいテクスチャを設定し直すか、None に戻してください。" + repairGuide;
                 return Compose(
-                    $"[Missing Texture] {_fileLabel} | Material {materialLabel} | {entry.TexturePropertyName}",
+                    $"[Missing Texture] {_fileLabel} | Material {materialLabel} | {propertyLabel}",
                     "ファイル: " + _assetPath,
                     DescribeUsedBy(),
                     "マテリアル: " + materialLabel,
-                    "プロパティ: " + propertyLabel,
+                    propertyLine,
                     $"参照先: GUID {entry.Guid} のテクスチャはプロジェクト内に存在しません (削除・移動・meta 再生成の可能性)",
                     fix);
             }
@@ -1577,7 +1633,7 @@ namespace Hidano.MissingReferenceFinder.Editor
                     $"プロパティ: {entry.TexturePropertyName} は現在のシェーダーに存在しません (シェーダーを切り替える前の値が残っているもの)",
                     $"参照先: GUID {entry.Guid} のテクスチャはプロジェクト内に存在しません (削除・移動・meta 再生成の可能性)",
                     "影響: このプロパティは Inspector に表示されず描画にも使われないため、ビルドは止めません。",
-                    $"対処: 消す場合は {MenuPaths.OpenWindow} のウィンドウにある「{MaterialRepairButtonLabel}」を実行するか、" +
+                    $"対処: 消す場合は {MenuPaths.OpenWindow} のウィンドウにある「{MaterialRepairSectionLabel}」で参照を None にするか、" +
                     "マテリアルの Inspector 右上のメニュー (⋮) → Remove Unused Properties... を実行してください。");
             }
 
