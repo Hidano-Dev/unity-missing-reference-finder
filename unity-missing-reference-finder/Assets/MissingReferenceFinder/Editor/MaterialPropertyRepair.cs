@@ -260,9 +260,9 @@ namespace Hidano.MissingReferenceFinder.Editor
         /// <summary>参照切れ (Missing) の参照が指している GUID (小文字)。参照切れでなければ null。</summary>
         private static string GetMissingGuid(SerializedProperty reference)
         {
-            // 参照先が存在しなくても、instanceID からファイル上の GUID を引ける
+            // 参照先が存在しなくても、参照先の ID からファイル上の GUID を引ける
             if (!SerializedFieldUtility.IsMissingReference(reference) ||
-                !AssetDatabase.TryGetGUIDAndLocalFileIdentifier(reference.objectReferenceInstanceIDValue, out var guid, out long _))
+                !SerializedFieldUtility.TryGetReferenceGuid(reference, out var guid))
             {
                 return null;
             }
