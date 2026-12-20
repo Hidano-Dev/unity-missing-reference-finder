@@ -39,14 +39,36 @@ namespace Hidano.MissingReferenceFinder.Editor
         // 参照
         // ------------------------------------------------------------------
 
-        /// <summary>参照先の instanceID が残っているのに解決できない (= Missing) か。None (未設定) は false。</summary>
+        /// <summary>参照先の ID が残っているのに解決できない (= Missing) か。None (未設定) は false。</summary>
         public static bool IsMissingReference(SerializedProperty property)
         {
-            // objectReferenceValue は参照先のアセットを読み込むので、instanceID を先に見る
+            // objectReferenceValue は参照先のアセットを読み込むので、ID を先に見る
             return property != null &&
                    property.propertyType == SerializedPropertyType.ObjectReference &&
-                   property.objectReferenceInstanceIDValue != 0 &&
+                   HasReferenceId(property) &&
                    property.objectReferenceValue == null;
+        }
+
+        // Unity 6.4 で参照先の ID が int (instanceID) から EntityId に変わり、6.5 で int 版の API が使えなくなった
+
+        /// <summary>参照先の ID が残っているか (参照先が存在するかは問わない)。</summary>
+        private static bool HasReferenceId(SerializedProperty property)
+        {
+#if UNITY_6000_4_OR_NEWER
+            return property.objectReferenceEntityIdValue != EntityId.None;
+#else
+            return property.objectReferenceInstanceIDValue != 0;
+#endif
+        }
+
+        /// <summary>参照先の ID からファイル上の GUID を引く。参照先が存在しなくても引ける。</summary>
+        public static bool TryGetReferenceGuid(SerializedProperty property, out string guid)
+        {
+#if UNITY_6000_4_OR_NEWER
+            return AssetDatabase.TryGetGUIDAndLocalFileIdentifier(property.objectReferenceEntityIdValue, out guid, out long _);
+#else
+            return AssetDatabase.TryGetGUIDAndLocalFileIdentifier(property.objectReferenceInstanceIDValue, out guid, out long _);
+#endif
         }
 
         // ------------------------------------------------------------------
